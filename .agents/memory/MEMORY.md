@@ -1,1 +1,0 @@
-- [Standalone Python projects in pnpm/Nix workspace](standalone-python-projects.md) — installing a Python module creates root pyproject.toml/uv.lock/.pythonlibs; gitignore them, they aren't part of a portable non-Node deliverable.
