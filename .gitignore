@@ -11,6 +11,11 @@ out-tsc
 # dependencies
 node_modules
 
+# Python testing env used only to verify the telegram-bot project inside this workspace
+/pyproject.toml
+/uv.lock
+/.pythonlibs
+
 # IDEs and editors
 /.idea
 .project
