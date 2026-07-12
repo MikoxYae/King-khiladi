@@ -1,0 +1,241 @@
+"""Product & plan catalog repository -- the Buy menu managed via Settings.
+
+Products and plans are soft-deleted only (``deleted: True``) so historical
+orders and memberships keep valid references. Each product/plan gets a
+short, random, callback-safe ``code`` used inside ``callback_data`` instead
+of the raw ObjectId.
+"""
+
+import re
+import secrets
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from bson import ObjectId
+from pymongo.errors import DuplicateKeyError, PyMongoError
+
+from database.db import get_collection
+
+_CODE_ATTEMPTS = 5
+
+
+def _products():
+    return get_collection("products")
+
+
+def _plans():
+    return get_collection("plans")
+
+
+def _new_code() -> str:
+    return secrets.token_hex(3)  # 6 lowercase hex chars -- short + callback-safe
+
+
+async def _unique_code(collection) -> str:
+    for _ in range(_CODE_ATTEMPTS):
+        code = _new_code()
+        existing = await collection.find_one({"code": code}, {"_id": 1})
+        if existing is None:
+            return code
+    raise RuntimeError("Could not generate a unique code. Please try again.")
+
+
+def _escape_regex(value: str) -> str:
+    return re.escape(value)
+
+
+# ---------------------------------------------------------------- products --
+
+async def create_product(name: str, button_text: str, created_by: int) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    code = await _unique_code(_products())
+    last = await _products().find_one(sort=[("sort_order", -1)])
+    sort_order = (last["sort_order"] + 1) if last else 0
+
+    document = {
+        "code": code,
+        "name": name,
+        "button_text": button_text,
+        "enabled": True,
+        "deleted": False,
+        "sort_order": sort_order,
+        "created_by": created_by,
+        "updated_by": created_by,
+        "created_at": now,
+        "updated_at": now,
+    }
+    try:
+        result = await _products().insert_one(document)
+    except DuplicateKeyError:
+        raise RuntimeError("Product code collision. Please try again.") from None
+    except PyMongoError as error:
+        raise RuntimeError("Failed to create product.") from error
+
+    document["_id"] = result.inserted_id
+    return document
+
+
+async def get_product_by_code(code: str) -> Optional[dict[str, Any]]:
+    try:
+        return await _products().find_one({"code": code})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to fetch product.") from error
+
+
+async def get_product_by_id(product_id: ObjectId) -> Optional[dict[str, Any]]:
+    try:
+        return await _products().find_one({"_id": product_id})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to fetch product.") from error
+
+
+async def find_active_product_by_name(name: str) -> Optional[dict[str, Any]]:
+    """Case-insensitive lookup among non-deleted products, used to reject duplicates."""
+    try:
+        return await _products().find_one(
+            {"deleted": False, "name": {"$regex": f"^{_escape_regex(name)}$", "$options": "i"}}
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to check for duplicate products.") from error
+
+
+async def list_enabled_products() -> list[dict[str, Any]]:
+    try:
+        cursor = _products().find({"enabled": True, "deleted": False}).sort("sort_order", 1)
+        return await cursor.to_list(length=200)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list products.") from error
+
+
+async def list_all_products() -> list[dict[str, Any]]:
+    try:
+        cursor = _products().find({"deleted": False}).sort("sort_order", 1)
+        return await cursor.to_list(length=500)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list products.") from error
+
+
+async def count_enabled_products() -> int:
+    try:
+        return await _products().count_documents({"enabled": True, "deleted": False})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to count products.") from error
+
+
+async def update_product(product_id: ObjectId, fields: dict[str, Any], *, updated_by: int) -> None:
+    fields = dict(fields)
+    fields["updated_by"] = updated_by
+    fields["updated_at"] = datetime.now(timezone.utc)
+    try:
+        await _products().update_one({"_id": product_id}, {"$set": fields})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to update product.") from error
+
+
+async def soft_delete_product(product_id: ObjectId, *, updated_by: int) -> None:
+    await update_product(product_id, {"enabled": False, "deleted": True}, updated_by=updated_by)
+    now = datetime.now(timezone.utc)
+    try:
+        await _plans().update_many(
+            {"product_id": product_id},
+            {"$set": {"enabled": False, "updated_by": updated_by, "updated_at": now}},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to disable plans for the removed product.") from error
+
+
+# -------------------------------------------------------------------- plans --
+
+async def create_plan(
+    *,
+    product_id: ObjectId,
+    name: str,
+    duration_days: int,
+    is_lifetime: bool,
+    price: int,
+    created_by: int,
+) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    code = await _unique_code(_plans())
+    last = await _plans().find_one({"product_id": product_id}, sort=[("sort_order", -1)])
+    sort_order = (last["sort_order"] + 1) if last else 0
+
+    document = {
+        "code": code,
+        "product_id": product_id,
+        "name": name,
+        "duration_days": duration_days,
+        "is_lifetime": is_lifetime,
+        "price": price,
+        "currency": "INR",
+        "enabled": True,
+        "deleted": False,
+        "sort_order": sort_order,
+        "created_by": created_by,
+        "updated_by": created_by,
+        "created_at": now,
+        "updated_at": now,
+    }
+    try:
+        result = await _plans().insert_one(document)
+    except DuplicateKeyError:
+        raise RuntimeError("Plan code collision. Please try again.") from None
+    except PyMongoError as error:
+        raise RuntimeError("Failed to create plan.") from error
+
+    document["_id"] = result.inserted_id
+    return document
+
+
+async def get_plan_by_code(code: str) -> Optional[dict[str, Any]]:
+    try:
+        return await _plans().find_one({"code": code})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to fetch plan.") from error
+
+
+async def get_plan_by_id(plan_id: ObjectId) -> Optional[dict[str, Any]]:
+    try:
+        return await _plans().find_one({"_id": plan_id})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to fetch plan.") from error
+
+
+async def list_enabled_plans(product_id: ObjectId) -> list[dict[str, Any]]:
+    try:
+        cursor = _plans().find(
+            {"product_id": product_id, "enabled": True, "deleted": False}
+        ).sort("sort_order", 1)
+        return await cursor.to_list(length=200)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list plans.") from error
+
+
+async def list_all_plans(product_id: ObjectId) -> list[dict[str, Any]]:
+    try:
+        cursor = _plans().find({"product_id": product_id, "deleted": False}).sort("sort_order", 1)
+        return await cursor.to_list(length=500)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list plans.") from error
+
+
+async def count_enabled_plans() -> int:
+    """Count of enabled, non-deleted plans across all products."""
+    try:
+        return await _plans().count_documents({"enabled": True, "deleted": False})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to count enabled plans.") from error
+
+
+async def update_plan(plan_id: ObjectId, fields: dict[str, Any], *, updated_by: int) -> None:
+    fields = dict(fields)
+    fields["updated_by"] = updated_by
+    fields["updated_at"] = datetime.now(timezone.utc)
+    try:
+        await _plans().update_one({"_id": plan_id}, {"$set": fields})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to update plan.") from error
+
+
+async def soft_delete_plan(plan_id: ObjectId, *, updated_by: int) -> None:
+    await update_plan(plan_id, {"enabled": False, "deleted": True}, updated_by=updated_by)

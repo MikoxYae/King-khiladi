@@ -1,0 +1,616 @@
+"""Settings > Premium: manage the product/plan catalog shown on Buy."""
+
+from bson import ObjectId
+from pyrogram import Client, filters
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from database import catalog
+from database.sessions import clear_session, start_session, update_session
+from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, require_staff_callback, safe_answer_callback
+from utils import clean_display_text, safe_text
+
+_MAX_NAME_LENGTH = 48
+_MAX_DURATION_DAYS = 3650
+_MAX_PRICE = 1_000_000
+
+
+def get_premium_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("ᴀᴅᴅ ᴘʀᴏᴅᴜᴄᴛ", callback_data="settings:premium:add_product")],
+            [InlineKeyboardButton("ᴍᴀɴᴀɢᴇ ᴘʀᴏᴅᴜᴄᴛs", callback_data="settings:premium:products")],
+            [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:home")],
+        ]
+    )
+
+
+@Client.on_callback_query(filters.regex("^settings:premium$"))
+async def settings_premium_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(message, caption_or_text="<b>ᴘʀᴇᴍɪᴜᴍ ᴄᴀᴛᴀʟᴏɢ</b>", keyboard=get_premium_menu_keyboard())
+
+
+# --------------------------------------------------------------- products --
+
+@Client.on_callback_query(filters.regex("^settings:premium:add_product$"))
+async def settings_premium_add_product_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    await start_session(callback_query.from_user.id, flow="add_product_name", step="awaiting_name")
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text="<b>ᴀᴅᴅ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴘʀᴏᴅᴜᴄᴛ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:premium")]]),
+    )
+
+
+async def handle_add_product_name_input(client: Client, message: Message, session: dict) -> None:
+    name = clean_display_text(message.text, max_length=_MAX_NAME_LENGTH)
+    if name is None:
+        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʀᴏᴅᴜᴄᴛ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        return
+
+    if await catalog.find_active_product_by_name(name) is not None:
+        await message.reply_text("<b>ᴀ ᴘʀᴏᴅᴜᴄᴛ ᴡɪᴛʜ ᴛʜɪs ɴᴀᴍᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs.</b>")
+        return
+
+    product = await catalog.create_product(name, name, message.from_user.id)
+    await clear_session(message.from_user.id)
+    await message.reply_text(
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ ᴄʀᴇᴀᴛᴇᴅ: {safe_text(name)}</b>\n\n<b>ɴᴏᴡ ᴀᴅᴅ ᴀᴛ ʟᴇᴀsᴛ ᴏɴᴇ ᴘʟᴀɴ.</b>",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")]]
+        ),
+    )
+
+
+async def _build_products_list() -> tuple[str, InlineKeyboardMarkup]:
+    products = await catalog.list_all_products()
+    if not products:
+        text = "<b>ɴᴏ ᴘʀᴏᴅᴜᴄᴛs ʏᴇᴛ.</b>"
+        rows = []
+    else:
+        text = "<b>ᴍᴀɴᴀɢᴇ ᴘʀᴏᴅᴜᴄᴛs</b>"
+        rows = [
+            [
+                InlineKeyboardButton(
+                    f"{product['name']} · {'ᴏɴ' if product['enabled'] else 'ᴏғғ'}",
+                    callback_data=f"settings:premium:product:{product['code']}",
+                )
+            ]
+            for product in products
+        ]
+    rows.append([InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+@Client.on_callback_query(filters.regex("^settings:premium:products$"))
+async def settings_premium_products_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    await safe_answer_callback(callback_query)
+    text, keyboard = await _build_products_list()
+    await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
+
+
+def _product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
+    toggle_label = "ᴅɪsᴀʙʟᴇ" if product["enabled"] else "ᴇɴᴀʙʟᴇ"
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("ʀᴇɴᴀᴍᴇ", callback_data=f"settings:premium:rename:{product['code']}")],
+            [InlineKeyboardButton(toggle_label, callback_data=f"settings:premium:toggle:{product['code']}")],
+            [InlineKeyboardButton("ᴠɪᴇᴡ ᴘʟᴀɴs", callback_data=f"settings:premium:plans:{product['code']}")],
+            [InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")],
+            [InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴘʀᴏᴅᴜᴄᴛ", callback_data=f"settings:premium:remove:{product['code']}")],
+            [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")],
+        ]
+    )
+
+
+async def _load_product_or_alert(callback_query: CallbackQuery, code: str) -> dict | None:
+    product = await catalog.get_product_by_code(code)
+    if product is None or product.get("deleted"):
+        await safe_answer_callback(callback_query, "ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.", show_alert=True)
+        return None
+    return product
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:product:([0-9a-f]{6})$"))
+async def settings_premium_product_detail_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    product = await _load_product_or_alert(callback_query, callback_query.matches[0].group(1))
+    if product is None:
+        return
+
+    await safe_answer_callback(callback_query)
+    status = "ᴇɴᴀʙʟᴇᴅ" if product["enabled"] else "ᴅɪsᴀʙʟᴇᴅ"
+    await edit_menu_message(
+        message,
+        caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>sᴛᴀᴛᴜs: {status}</b>",
+        keyboard=_product_detail_keyboard(product),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:toggle:([0-9a-f]{6})$"))
+async def settings_premium_toggle_product_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    product = await _load_product_or_alert(callback_query, callback_query.matches[0].group(1))
+    if product is None:
+        return
+
+    await catalog.update_product(product["_id"], {"enabled": not product["enabled"]}, updated_by=callback_query.from_user.id)
+    product = await catalog.get_product_by_id(product["_id"])
+    await safe_answer_callback(callback_query)
+    status = "ᴇɴᴀʙʟᴇᴅ" if product["enabled"] else "ᴅɪsᴀʙʟᴇᴅ"
+    await edit_menu_message(
+        message,
+        caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>sᴛᴀᴛᴜs: {status}</b>",
+        keyboard=_product_detail_keyboard(product),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:remove:([0-9a-f]{6})$"))
+async def settings_premium_remove_product_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    product = await _load_product_or_alert(callback_query, callback_query.matches[0].group(1))
+    if product is None:
+        return
+
+    await catalog.soft_delete_product(product["_id"], updated_by=callback_query.from_user.id)
+    await safe_answer_callback(callback_query, "ᴘʀᴏᴅᴜᴄᴛ ʀᴇᴍᴏᴠᴇᴅ.", show_alert=True)
+    text, keyboard = await _build_products_list()
+    await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:rename:([0-9a-f]{6})$"))
+async def settings_premium_rename_product_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    product = await _load_product_or_alert(callback_query, callback_query.matches[0].group(1))
+    if product is None:
+        return
+
+    await start_session(
+        callback_query.from_user.id,
+        flow="rename_product",
+        step="awaiting_name",
+        data={"product_id": str(product["_id"])},
+    )
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text="<b>ʀᴇɴᴀᴍᴇ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ɴᴇᴡ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data=f"settings:premium:product:{product['code']}")]]
+        ),
+    )
+
+
+async def handle_rename_product_input(client: Client, message: Message, session: dict) -> None:
+    name = clean_display_text(message.text, max_length=_MAX_NAME_LENGTH)
+    if name is None:
+        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        return
+
+    product_id = ObjectId(session["data"]["product_id"])
+    product = await catalog.get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        await clear_session(message.from_user.id)
+        await message.reply_text("<b>ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        return
+
+    duplicate = await catalog.find_active_product_by_name(name)
+    if duplicate is not None and duplicate["_id"] != product_id:
+        await message.reply_text("<b>ᴀ ᴘʀᴏᴅᴜᴄᴛ ᴡɪᴛʜ ᴛʜɪs ɴᴀᴍᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs.</b>")
+        return
+
+    await catalog.update_product(product_id, {"name": name, "button_text": name}, updated_by=message.from_user.id)
+    await clear_session(message.from_user.id)
+    await message.reply_text(
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ ʀᴇɴᴀᴍᴇᴅ ᴛᴏ: {safe_text(name)}</b>",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:product:{product['code']}")]]
+        ),
+    )
+
+
+# ------------------------------------------------------------------ plans --
+
+async def _build_plans_list(product: dict) -> tuple[str, InlineKeyboardMarkup]:
+    plans = await catalog.list_all_plans(product["_id"])
+    if not plans:
+        text = f"<b>{safe_text(product['name'])}</b>\n\n<b>ɴᴏ ᴘʟᴀɴs ʏᴇᴛ.</b>"
+        rows = []
+    else:
+        text = f"<b>{safe_text(product['name'])} — ᴘʟᴀɴs</b>"
+        rows = []
+        for plan in plans:
+            duration = "ʟɪғᴇᴛɪᴍᴇ" if plan["is_lifetime"] else f"{plan['duration_days']}ᴅ"
+            status = "ᴏɴ" if plan["enabled"] else "ᴏғғ"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{plan['name']} · {duration} · ₹{plan['price']} · {status}",
+                        callback_data=f"settings:premium:plan:{plan['code']}",
+                    )
+                ]
+            )
+    rows.append([InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")])
+    rows.append([InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:product:{product['code']}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:plans:([0-9a-f]{6})$"))
+async def settings_premium_plans_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    product = await _load_product_or_alert(callback_query, callback_query.matches[0].group(1))
+    if product is None:
+        return
+
+    await safe_answer_callback(callback_query)
+    text, keyboard = await _build_plans_list(product)
+    await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:add_plan:([0-9a-f]{6})$"))
+async def settings_premium_add_plan_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    product = await _load_product_or_alert(callback_query, callback_query.matches[0].group(1))
+    if product is None:
+        return
+
+    await start_session(
+        callback_query.from_user.id,
+        flow="add_plan_name",
+        step="awaiting_name",
+        data={"product_id": str(product["_id"])},
+    )
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text="<b>ᴀᴅᴅ ᴘʟᴀɴ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data=f"settings:premium:plans:{product['code']}")]]
+        ),
+    )
+
+
+async def handle_add_plan_name_input(client: Client, message: Message, session: dict) -> None:
+    name = clean_display_text(message.text, max_length=_MAX_NAME_LENGTH)
+    if name is None:
+        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        return
+
+    data = dict(session["data"])
+    data["name"] = name
+    await update_session(message.from_user.id, flow="add_plan_duration", step="awaiting_duration", data=data)
+    await message.reply_text(
+        "<b>sᴇɴᴅ ᴛʜᴇ ᴅᴜʀᴀᴛɪᴏɴ ɪɴ ᴅᴀʏs, ᴏʀ sᴇɴᴅ \"lifetime\", ᴏʀ /cancel.</b>"
+    )
+
+
+async def handle_add_plan_duration_input(client: Client, message: Message, session: dict) -> None:
+    raw = (message.text or "").strip().lower()
+    if raw == "lifetime":
+        is_lifetime = True
+        duration_days = 0
+    else:
+        if not raw.isdigit() or not (0 < int(raw) <= _MAX_DURATION_DAYS):
+            await message.reply_text(
+                f"<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍʙᴇʀ ᴏғ ᴅᴀʏs (1-{_MAX_DURATION_DAYS}) ᴏʀ \"lifetime\", ᴏʀ /cancel.</b>"
+            )
+            return
+        is_lifetime = False
+        duration_days = int(raw)
+
+    data = dict(session["data"])
+    data["is_lifetime"] = is_lifetime
+    data["duration_days"] = duration_days
+    await update_session(message.from_user.id, flow="add_plan_rate", step="awaiting_price", data=data)
+    await message.reply_text("<b>sᴇɴᴅ ᴛʜᴇ ᴘʀɪᴄᴇ ɪɴ ʀᴜᴘᴇᴇs (ᴡʜᴏʟᴇ ɴᴜᴍʙᴇʀ), ᴏʀ /cancel.</b>")
+
+
+async def handle_add_plan_price_input(client: Client, message: Message, session: dict) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or not (0 < int(raw) <= _MAX_PRICE):
+        await message.reply_text(f"<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴡʜᴏʟᴇ-ʀᴜᴘᴇᴇ ᴘʀɪᴄᴇ (1-{_MAX_PRICE}), ᴏʀ /cancel.</b>")
+        return
+
+    data = session["data"]
+    product_id = ObjectId(data["product_id"])
+    product = await catalog.get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        await clear_session(message.from_user.id)
+        await message.reply_text("<b>ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        return
+
+    plan = await catalog.create_plan(
+        product_id=product_id,
+        name=data["name"],
+        duration_days=data["duration_days"],
+        is_lifetime=data["is_lifetime"],
+        price=int(raw),
+        created_by=message.from_user.id,
+    )
+    await clear_session(message.from_user.id)
+    await message.reply_text(
+        f"<b>ᴘʟᴀɴ ᴄʀᴇᴀᴛᴇᴅ: {safe_text(plan['name'])}</b>",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("ᴀᴅᴅ ᴀɴᴏᴛʜᴇʀ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")],
+                [InlineKeyboardButton("ғɪɴɪsʜ", callback_data=f"settings:premium:plans:{product['code']}")],
+            ]
+        ),
+    )
+
+
+def _plan_detail_keyboard(plan: dict, product_code: str) -> InlineKeyboardMarkup:
+    toggle_label = "ᴅɪsᴀʙʟᴇ" if plan["enabled"] else "ᴇɴᴀʙʟᴇ"
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("ᴇᴅɪᴛ ɴᴀᴍᴇ", callback_data=f"settings:premium:editplanname:{plan['code']}")],
+            [InlineKeyboardButton("ᴇᴅɪᴛ ᴅᴜʀᴀᴛɪᴏɴ", callback_data=f"settings:premium:editplanduration:{plan['code']}")],
+            [InlineKeyboardButton("ᴇᴅɪᴛ ʀᴀᴛᴇ", callback_data=f"settings:premium:editplanrate:{plan['code']}")],
+            [InlineKeyboardButton(toggle_label, callback_data=f"settings:premium:toggleplan:{plan['code']}")],
+            [InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ", callback_data=f"settings:premium:removeplan:{plan['code']}")],
+            [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plans:{product_code}")],
+        ]
+    )
+
+
+async def _load_plan_or_alert(callback_query: CallbackQuery, code: str) -> dict | None:
+    plan = await catalog.get_plan_by_code(code)
+    if plan is None or plan.get("deleted"):
+        await safe_answer_callback(callback_query, "ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.", show_alert=True)
+        return None
+    return plan
+
+
+def _plan_detail_text(plan: dict) -> str:
+    duration = "ʟɪғᴇᴛɪᴍᴇ" if plan["is_lifetime"] else f"{plan['duration_days']} ᴅᴀʏs"
+    status = "ᴇɴᴀʙʟᴇᴅ" if plan["enabled"] else "ᴅɪsᴀʙʟᴇᴅ"
+    return (
+        f"<b>{safe_text(plan['name'])}</b>\n\n"
+        f"<b>ᴅᴜʀᴀᴛɪᴏɴ: {duration}</b>\n"
+        f"<b>ᴘʀɪᴄᴇ: ₹{plan['price']}</b>\n"
+        f"<b>sᴛᴀᴛᴜs: {status}</b>"
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:plan:([0-9a-f]{6})$"))
+async def settings_premium_plan_detail_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    plan = await _load_plan_or_alert(callback_query, callback_query.matches[0].group(1))
+    if plan is None:
+        return
+    product = await catalog.get_product_by_id(plan["product_id"])
+
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text=_plan_detail_text(plan),
+        keyboard=_plan_detail_keyboard(plan, product["code"] if product else ""),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:toggleplan:([0-9a-f]{6})$"))
+async def settings_premium_toggle_plan_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    plan = await _load_plan_or_alert(callback_query, callback_query.matches[0].group(1))
+    if plan is None:
+        return
+
+    await catalog.update_plan(plan["_id"], {"enabled": not plan["enabled"]}, updated_by=callback_query.from_user.id)
+    plan = await catalog.get_plan_by_id(plan["_id"])
+    product = await catalog.get_product_by_id(plan["product_id"])
+
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text=_plan_detail_text(plan),
+        keyboard=_plan_detail_keyboard(plan, product["code"] if product else ""),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:removeplan:([0-9a-f]{6})$"))
+async def settings_premium_remove_plan_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    plan = await _load_plan_or_alert(callback_query, callback_query.matches[0].group(1))
+    if plan is None:
+        return
+    product = await catalog.get_product_by_id(plan["product_id"])
+
+    await catalog.soft_delete_plan(plan["_id"], updated_by=callback_query.from_user.id)
+    await safe_answer_callback(callback_query, "ᴘʟᴀɴ ʀᴇᴍᴏᴠᴇᴅ.", show_alert=True)
+    if product is not None:
+        text, keyboard = await _build_plans_list(product)
+        await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
+
+
+async def _start_edit_plan_flow(callback_query: CallbackQuery, *, flow: str, prompt: str) -> None:
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    plan = await _load_plan_or_alert(callback_query, callback_query.matches[0].group(1))
+    if plan is None:
+        return
+
+    await start_session(callback_query.from_user.id, flow=flow, step="awaiting_value", data={"plan_id": str(plan["_id"])})
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text=prompt,
+        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data=f"settings:premium:plan:{plan['code']}")]]),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:editplanname:([0-9a-f]{6})$"))
+async def settings_premium_edit_plan_name_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await _start_edit_plan_flow(
+        callback_query, flow="edit_plan_name", prompt="<b>sᴇɴᴅ ᴛʜᴇ ɴᴇᴡ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>"
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:editplanduration:([0-9a-f]{6})$"))
+async def settings_premium_edit_plan_duration_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await _start_edit_plan_flow(
+        callback_query,
+        flow="edit_plan_duration",
+        prompt="<b>sᴇɴᴅ ᴛʜᴇ ɴᴇᴡ ᴅᴜʀᴀᴛɪᴏɴ ɪɴ ᴅᴀʏs, ᴏʀ \"lifetime\", ᴏʀ /cancel.</b>",
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:editplanrate:([0-9a-f]{6})$"))
+async def settings_premium_edit_plan_rate_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await _start_edit_plan_flow(
+        callback_query, flow="edit_plan_rate", prompt="<b>sᴇɴᴅ ᴛʜᴇ ɴᴇᴡ ᴘʀɪᴄᴇ ɪɴ ʀᴜᴘᴇᴇs, ᴏʀ /cancel.</b>"
+    )
+
+
+async def _load_edit_plan(session: dict) -> dict | None:
+    return await catalog.get_plan_by_id(ObjectId(session["data"]["plan_id"]))
+
+
+async def handle_edit_plan_name_input(client: Client, message: Message, session: dict) -> None:
+    name = clean_display_text(message.text, max_length=_MAX_NAME_LENGTH)
+    if name is None:
+        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        return
+
+    plan = await _load_edit_plan(session)
+    if plan is None or plan.get("deleted"):
+        await clear_session(message.from_user.id)
+        await message.reply_text("<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        return
+
+    await catalog.update_plan(plan["_id"], {"name": name}, updated_by=message.from_user.id)
+    await clear_session(message.from_user.id)
+    await message.reply_text(
+        f"<b>ᴘʟᴀɴ ʀᴇɴᴀᴍᴇᴅ ᴛᴏ: {safe_text(name)}</b>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]),
+    )
+
+
+async def handle_edit_plan_duration_input(client: Client, message: Message, session: dict) -> None:
+    raw = (message.text or "").strip().lower()
+    if raw == "lifetime":
+        fields = {"is_lifetime": True, "duration_days": 0}
+    else:
+        if not raw.isdigit() or not (0 < int(raw) <= _MAX_DURATION_DAYS):
+            await message.reply_text(
+                f"<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍʙᴇʀ ᴏғ ᴅᴀʏs (1-{_MAX_DURATION_DAYS}) ᴏʀ \"lifetime\", ᴏʀ /cancel.</b>"
+            )
+            return
+        fields = {"is_lifetime": False, "duration_days": int(raw)}
+
+    plan = await _load_edit_plan(session)
+    if plan is None or plan.get("deleted"):
+        await clear_session(message.from_user.id)
+        await message.reply_text("<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        return
+
+    await catalog.update_plan(plan["_id"], fields, updated_by=message.from_user.id)
+    await clear_session(message.from_user.id)
+    await message.reply_text(
+        "<b>ᴘʟᴀɴ ᴅᴜʀᴀᴛɪᴏɴ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]),
+    )
+
+
+async def handle_edit_plan_rate_input(client: Client, message: Message, session: dict) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or not (0 < int(raw) <= _MAX_PRICE):
+        await message.reply_text(f"<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴡʜᴏʟᴇ-ʀᴜᴘᴇᴇ ᴘʀɪᴄᴇ (1-{_MAX_PRICE}), ᴏʀ /cancel.</b>")
+        return
+
+    plan = await _load_edit_plan(session)
+    if plan is None or plan.get("deleted"):
+        await clear_session(message.from_user.id)
+        await message.reply_text("<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        return
+
+    await catalog.update_plan(plan["_id"], {"price": int(raw)}, updated_by=message.from_user.id)
+    await clear_session(message.from_user.id)
+    await message.reply_text(
+        "<b>ᴘʟᴀɴ ᴘʀɪᴄᴇ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]),
+    )

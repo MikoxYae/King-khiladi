@@ -1,0 +1,189 @@
+"""Settings > Payment: UPI ID, payee name, payment API key, enable/disable."""
+
+from pyrogram import Client, filters
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from database.catalog import count_enabled_plans, count_enabled_products
+from database.sessions import clear_session, start_session
+from database.settings import get_settings, is_payment_configured, update_settings
+from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, require_staff_callback, safe_answer_callback
+from utils import clean_display_text, mask_secret, mask_upi_id, safe_text
+
+_MAX_UPI_ID_LENGTH = 64
+_MAX_PAYEE_NAME_LENGTH = 64
+_MAX_API_KEY_LENGTH = 256
+
+
+def get_payment_keyboard(*, payments_enabled: bool) -> InlineKeyboardMarkup:
+    toggle_label = "ᴅɪsᴀʙʟᴇ ᴘᴀʏᴍᴇɴᴛs" if payments_enabled else "ᴇɴᴀʙʟᴇ ᴘᴀʏᴍᴇɴᴛs"
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("sᴇᴛ ᴜᴘɪ ɪᴅ", callback_data="settings:payment:set_upi")],
+            [InlineKeyboardButton("sᴇᴛ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ", callback_data="settings:payment:set_payee")],
+            [InlineKeyboardButton("sᴇᴛ ᴀᴘɪ ᴋᴇʏ", callback_data="settings:payment:set_key")],
+            [InlineKeyboardButton(toggle_label, callback_data="settings:payment:toggle")],
+            [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:home")],
+        ]
+    )
+
+
+async def _build_caption() -> tuple[str, bool]:
+    current_settings = await get_settings()
+    configured = is_payment_configured(current_settings)
+    payments_enabled = bool(current_settings.get("payments_enabled"))
+
+    lines = [
+        "<b>ᴘᴀʏᴍᴇɴᴛ sᴇᴛᴛɪɴɢs</b>",
+        "",
+        f"<b>ᴜᴘɪ ɪᴅ: {safe_text(mask_upi_id(current_settings.get('upi_id')))}</b>",
+        f"<b>ᴘᴀʏᴇᴇ ɴᴀᴍᴇ: {safe_text(current_settings.get('payee_name') or 'ɴᴏᴛ sᴇᴛ')}</b>",
+        f"<b>ᴀᴘɪ ᴋᴇʏ: {safe_text(mask_secret(current_settings.get('payment_api_key')))}</b>",
+        f"<b>sᴛᴀᴛᴜs: {'ᴇɴᴀʙʟᴇᴅ' if payments_enabled else 'ᴅɪsᴀʙʟᴇᴅ'}</b>",
+    ]
+    if not configured:
+        lines.append("")
+        lines.append("<b>sᴇᴛ ᴀʟʟ ᴛʜʀᴇᴇ ᴠᴀʟᴜᴇs ᴀʙᴏᴠᴇ ʙᴇғᴏʀᴇ ᴇɴᴀʙʟɪɴɢ ᴘᴀʏᴍᴇɴᴛs.</b>")
+    return "\n".join(lines), payments_enabled
+
+
+@Client.on_callback_query(filters.regex("^settings:payment$"))
+async def settings_payment_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    await safe_answer_callback(callback_query)
+    caption, payments_enabled = await _build_caption()
+    await edit_menu_message(message, caption_or_text=caption, keyboard=get_payment_keyboard(payments_enabled=payments_enabled))
+
+
+async def _start_input_flow(callback_query: CallbackQuery, *, flow: str, prompt: str) -> None:
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    await start_session(callback_query.from_user.id, flow=flow, step="awaiting_value")
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text=prompt,
+        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:payment")]]),
+    )
+
+
+@Client.on_callback_query(filters.regex("^settings:payment:set_upi$"))
+async def settings_payment_set_upi_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await _start_input_flow(
+        callback_query,
+        flow="set_upi_id",
+        prompt="<b>sᴇᴛ ᴜᴘɪ ɪᴅ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴜᴘɪ ɪᴅ (ᴇ.ɢ. ɴᴀᴍᴇ@ʙᴀɴᴋ), ᴏʀ /cancel.</b>",
+    )
+
+
+@Client.on_callback_query(filters.regex("^settings:payment:set_payee$"))
+async def settings_payment_set_payee_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await _start_input_flow(
+        callback_query,
+        flow="set_payee_name",
+        prompt="<b>sᴇᴛ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ ᴛᴏ sʜᴏᴡ ᴏɴ ᴛʜᴇ QR, ᴏʀ /cancel.</b>",
+    )
+
+
+@Client.on_callback_query(filters.regex("^settings:payment:set_key$"))
+async def settings_payment_set_key_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await _start_input_flow(
+        callback_query,
+        flow="set_api_key",
+        prompt="<b>sᴇᴛ ᴀᴘɪ ᴋᴇʏ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴘᴀʏᴍᴇɴᴛ ᴀᴘɪ ᴋᴇʏ, ᴏʀ /cancel.</b>\n\n<b>ᴛʜɪs ᴍᴇssᴀɢᴇ ᴡɪʟʟ ɴᴏᴛ ʙᴇ ʟᴏɢɢᴇᴅ.</b>",
+    )
+
+
+@Client.on_callback_query(filters.regex("^settings:payment:toggle$"))
+async def settings_payment_toggle_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    current_settings = await get_settings()
+    payments_enabled = bool(current_settings.get("payments_enabled"))
+
+    if not payments_enabled:
+        if not is_payment_configured(current_settings):
+            await safe_answer_callback(
+                callback_query, "sᴇᴛ ᴜᴘɪ ɪᴅ, ᴘᴀʏᴇᴇ ɴᴀᴍᴇ ᴀɴᴅ ᴀᴘɪ ᴋᴇʏ ғɪʀsᴛ.", show_alert=True
+            )
+            return
+        if await count_enabled_products() == 0 or await count_enabled_plans() == 0:
+            await safe_answer_callback(
+                callback_query, "ᴀᴅᴅ ᴀᴛ ʟᴇᴀsᴛ ᴏɴᴇ ᴘʀᴏᴅᴜᴄᴛ ᴀɴᴅ ᴘʟᴀɴ ғɪʀsᴛ.", show_alert=True
+            )
+            return
+
+    await update_settings({"payments_enabled": not payments_enabled}, updated_by=callback_query.from_user.id)
+    await safe_answer_callback(callback_query)
+    caption, new_state = await _build_caption()
+    await edit_menu_message(message, caption_or_text=caption, keyboard=get_payment_keyboard(payments_enabled=new_state))
+
+
+async def handle_set_upi_id_input(client: Client, message: Message, session: dict) -> None:
+    value = clean_display_text(message.text, max_length=_MAX_UPI_ID_LENGTH)
+    if value is None or "@" not in value:
+        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴜᴘɪ ɪᴅ (ᴇ.ɢ. ɴᴀᴍᴇ@ʙᴀɴᴋ), ᴏʀ /cancel.</b>")
+        return
+
+    await update_settings({"upi_id": value}, updated_by=message.from_user.id)
+    await clear_session(message.from_user.id)
+    await message.reply_text(
+        "<b>ᴜᴘɪ ɪᴅ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:payment")]]),
+    )
+
+
+async def handle_set_payee_name_input(client: Client, message: Message, session: dict) -> None:
+    value = clean_display_text(message.text, max_length=_MAX_PAYEE_NAME_LENGTH)
+    if value is None:
+        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        return
+
+    await update_settings({"payee_name": value}, updated_by=message.from_user.id)
+    await clear_session(message.from_user.id)
+    await message.reply_text(
+        "<b>ᴘᴀʏᴇᴇ ɴᴀᴍᴇ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:payment")]]),
+    )
+
+
+async def handle_set_api_key_input(client: Client, message: Message, session: dict) -> None:
+    value = clean_display_text(message.text, max_length=_MAX_API_KEY_LENGTH)
+    if value is None:
+        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴀᴘɪ ᴋᴇʏ, ᴏʀ /cancel.</b>")
+        return
+
+    await update_settings({"payment_api_key": value}, updated_by=message.from_user.id)
+    await clear_session(message.from_user.id)
+
+    # Best-effort: delete the message containing the raw API key so it does
+    # not linger in the chat history longer than necessary.
+    try:
+        await message.delete()
+    except Exception:  # noqa: BLE001 - deletion is a courtesy, never required
+        pass
+
+    await client.send_message(
+        message.from_user.id,
+        "<b>ᴀᴘɪ ᴋᴇʏ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:payment")]]),
+    )
