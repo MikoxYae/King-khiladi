@@ -26,19 +26,19 @@ def get_int_env(name: str, default: int = 0) -> int:
         ) from error
 
 
-API_ID = get_int_env("API_ID")
-API_HASH = os.getenv("API_HASH", "").strip()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+API_ID = get_int_env("API_ID", "32947515")
+API_HASH = os.getenv("API_HASH", "cc73af06049861e86e404ddd1fc6da35").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8623020985:AAH75F8ub3oJYdCMPYji-QeQM0OhqBUy4Ks").strip()
 
-OWNER_ID = get_int_env("OWNER_ID")
+OWNER_ID = get_int_env("OWNER_ID", "7778005218")
 
-MONGO_URL = os.getenv("MONGO_URL", "").strip()
+MONGO_URL = os.getenv("MONGO_URL", "mongodb+srv://Payal:Aloksingh@payal.jv2kwch.mongodb.net/?appName=Payal").strip()
 DATABASE_NAME = os.getenv(
     "DATABASE_NAME",
     "MikoClientBot",
 ).strip() or "MikoClientBot"
 
-LOG_CHANNEL = get_int_env("LOG_CHANNEL")
+LOG_CHANNEL = get_int_env("LOG_CHANNEL", "-1004441544932")
 
 DEFAULT_START_PIC = (
     "https://graph.org/file/"
