@@ -23,22 +23,47 @@ class Database:
         self._users = None
 
     async def connect(self) -> None:
-        """Open the MongoDB connection and verify it is reachable."""
-        self._client = AsyncIOMotorClient(self._mongo_url, serverSelectionTimeoutMS=8000)
-        database = self._client[self._database_name]
-        self._users = database["users"]
+        """Open the MongoDB connection and verify it is reachable.
 
-        # Fails fast with a clear error if MongoDB is unreachable, without
-        # ever leaking the connection string.
-        await self._client.admin.command("ping")
+        Any existing client is closed first. The new client is built in a
+        local variable and only assigned to instance state after the ping
+        and index creation both succeed, so a failed (re)connect never
+        leaves a half-initialized client behind, and repeated/retried calls
+        never leak multiple Motor clients.
+        """
+        self._close_current_client()
 
-        await self._users.create_index("user_id", unique=True)
+        new_client: AsyncIOMotorClient = AsyncIOMotorClient(
+            self._mongo_url,
+            serverSelectionTimeoutMS=8000,
+            tz_aware=True,
+            tzinfo=timezone.utc,
+        )
+
+        try:
+            # Fails fast with a clear error if MongoDB is unreachable, without
+            # ever leaking the connection string.
+            await new_client.admin.command("ping")
+
+            users = new_client[self._database_name]["users"]
+            await users.create_index("user_id", unique=True)
+        except Exception as error:  # noqa: BLE001 - sanitize before re-raising
+            new_client.close()
+            raise RuntimeError("Failed to connect to the database.") from error
+
+        self._client = new_client
+        self._users = users
 
     async def close(self) -> None:
-        """Close the MongoDB connection cleanly."""
+        """Close the MongoDB connection cleanly. Safe to call repeatedly."""
+        self._close_current_client()
+
+    def _close_current_client(self) -> None:
+        """Close and clear the current client/collection reference, if any."""
         if self._client is not None:
             self._client.close()
-            self._client = None
+        self._client = None
+        self._users = None
 
     def _require_connection(self):
         if self._users is None:

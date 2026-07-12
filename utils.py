@@ -1,10 +1,14 @@
 """Small reusable helpers shared across plugins."""
 
-from html import escape
+import re
+from html import escape, unescape
+from typing import Optional
 
 from pyrogram.types import User
 
 import config
+
+_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def safe_mention(user: User) -> str:
@@ -17,6 +21,23 @@ def safe_mention(user: User) -> str:
     """
     name = escape(user.first_name or "there")
     return f'<a href="tg://user?id={user.id}">{name}</a>'
+
+
+def safe_text(value: Optional[str]) -> str:
+    """HTML-escape an arbitrary display string before embedding it in HTML
+    output (e.g. a dynamically fetched bot name)."""
+    return escape(value or "")
+
+
+def html_to_plain_text(html_text: str) -> str:
+    """Convert an HTML-formatted string into plain text.
+
+    Used for contexts that do not render HTML, such as
+    ``callback_query.answer(..., show_alert=True)``, which would otherwise
+    display raw ``<b>`` tags to the user.
+    """
+    without_tags = _TAG_RE.sub("", html_text)
+    return unescape(without_tags).strip()
 
 
 def is_owner(user_id: int) -> bool:

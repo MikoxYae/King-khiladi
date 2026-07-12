@@ -13,6 +13,8 @@ import asyncio
 import logging
 import signal
 import sys
+from html import escape
+from typing import Optional
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
@@ -64,23 +66,39 @@ class MikoBot(Client):
         await self._send_startup_log()
 
     async def stop(self, *args, **kwargs) -> None:
-        await super().stop(*args, **kwargs)
-        self.is_started = False
+        try:
+            await super().stop(*args, **kwargs)
+        finally:
+            self.is_started = False
 
     async def _send_startup_log(self) -> None:
+        """Send an optional startup notice to LOG_CHANNEL.
+
+        This is best-effort only: any failure here (Telegram error or a
+        local formatting/input error) is logged and swallowed -- it must
+        never stop the bot from running.
+        """
         if not config.LOG_CHANNEL:
             return
 
+        bot_name = escape(self.bot_name)
+        username_line = (
+            f"<b>ᴜsᴇʀɴᴀᴍᴇ: @{escape(self.bot_username)}</b>\n"
+            if self.bot_username
+            else "<b>ᴜsᴇʀɴᴀᴍᴇ: ɴᴏᴛ sᴇᴛ</b>\n"
+        )
         text = (
             "<b>ʙᴏᴛ sᴛᴀʀᴛᴇᴅ sᴜᴄᴄᴇssғᴜʟʟʏ</b>\n\n"
-            f"<b>ʙᴏᴛ: {self.bot_name}</b>\n"
-            f"<b>ᴜsᴇʀɴᴀᴍᴇ: @{self.bot_username}</b>\n"
+            f"<b>ʙᴏᴛ: {bot_name}</b>\n"
+            f"{username_line}"
             f"<b>ʙᴏᴛ ɪᴅ: {self.bot_id}</b>"
         )
 
         try:
-            await self.send_message(config.LOG_CHANNEL, text, parse_mode="html")
-        except RPCError as error:
+            # The client already defaults to ParseMode.HTML; no explicit
+            # parse_mode is passed here.
+            await self.send_message(config.LOG_CHANNEL, text)
+        except (RPCError, ValueError, TypeError) as error:
             log.warning("Could not send startup message to LOG_CHANNEL: %s", error)
 
 
@@ -111,9 +129,11 @@ async def main() -> None:
 
     log.info("Starting bot.")
 
-    await _connect_database_with_retry()
-
-    app = MikoBot()
+    # Guarded state: cleanup below only touches what actually got created,
+    # regardless of which step failed (MongoDB connect, client construction,
+    # Telegram login, plugin loading, get_me(), or startup logging).
+    app: Optional[MikoBot] = None
+    database_connected = False
 
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
@@ -132,6 +152,10 @@ async def main() -> None:
                 pass
 
     try:
+        await _connect_database_with_retry()
+        database_connected = True
+
+        app = MikoBot()
         await app.start()
         log.info("Bot is running. Press Ctrl+C to stop.")
         await stop_event.wait()
@@ -140,16 +164,17 @@ async def main() -> None:
         raise
     finally:
         log.info("Shutting down.")
-        if app.is_started:
+        if app is not None and app.is_started:
             try:
                 await app.stop()
             except Exception:  # noqa: BLE001 - best-effort shutdown
                 log.exception("Error while stopping the Telegram client.")
-        try:
-            await close_database()
-            log.info("MongoDB connection closed.")
-        except Exception:  # noqa: BLE001 - best-effort shutdown
-            log.exception("Error while closing the database connection.")
+        if database_connected:
+            try:
+                await close_database()
+                log.info("MongoDB connection closed.")
+            except Exception:  # noqa: BLE001 - best-effort shutdown
+                log.exception("Error while closing the database connection.")
 
 
 if __name__ == "__main__":

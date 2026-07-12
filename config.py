@@ -40,10 +40,15 @@ DATABASE_NAME = os.getenv(
 
 LOG_CHANNEL = get_int_env("LOG_CHANNEL")
 
-START_PIC = os.getenv(
-    "START_PIC",
-    "https://graph.org/file/1489725d1d2f2014046a6-e1e6eb71799939cc1b.jpg",
-).strip()
+DEFAULT_START_PIC = (
+    "https://graph.org/file/"
+    "1489725d1d2f2014046a6-e1e6eb71799939cc1b.jpg"
+)
+
+START_PIC = (
+    os.getenv("START_PIC", "").strip()
+    or DEFAULT_START_PIC
+)
 
 SESSION_NAME = "MikoBot"
 COMMAND_PREFIXES = ["/", "!", "."]

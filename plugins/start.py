@@ -1,19 +1,24 @@
 """Start plugin: /start command and its help button."""
 
+import logging
+
 from pyrogram import Client, filters
 from pyrogram.errors import RPCError
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 import config
 from database.db import add_user
-from utils import is_maintenance_blocked, safe_mention
+from utils import is_maintenance_blocked, safe_mention, safe_text
+
+log = logging.getLogger("miko")
 
 
 def get_start_caption(user: User, bot_name: str) -> str:
     mention = safe_mention(user)
+    name = safe_text(bot_name)
     return (
         f"<b>ʜᴇʟʟᴏ {mention}</b>\n\n"
-        f"<b>ɪ ᴀᴍ {bot_name}.</b>\n\n"
+        f"<b>ɪ ᴀᴍ {name}.</b>\n\n"
         "<b>ᴛʜɪs ʙᴏᴛ ɪs ᴄᴜʀʀᴇɴᴛʟʏ ʙᴇɪɴɢ ᴘʀᴇᴘᴀʀᴇᴅ ғᴏʀ ɪᴛs ᴍᴀɪɴ sᴇʀᴠɪᴄᴇs.</b>\n\n"
         "<b>ᴜsᴇ ᴛʜᴇ ʙᴜᴛᴛᴏɴ ʙᴇʟᴏᴡ ᴛᴏ ᴠɪᴇᴡ ᴛʜᴇ ʙᴀsɪᴄ ʜᴇʟᴘ ᴍᴇɴᴜ.</b>"
     )
@@ -25,7 +30,9 @@ def get_start_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-@Client.on_message(filters.command("start") & filters.private)
+@Client.on_message(
+    filters.command("start", prefixes=config.COMMAND_PREFIXES) & filters.private
+)
 async def start_command(client: Client, message: Message) -> None:
     user = message.from_user
 
@@ -53,5 +60,6 @@ async def start_command(client: Client, message: Message) -> None:
             caption=caption,
             reply_markup=keyboard,
         )
-    except RPCError:
+    except (RPCError, ValueError, TypeError, OSError) as error:
+        log.warning("Failed to send START_PIC on /start, falling back to text: %s", error)
         await message.reply_text(caption, reply_markup=keyboard)
