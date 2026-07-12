@@ -25,31 +25,41 @@ class Database:
     async def connect(self) -> None:
         """Open the MongoDB connection and verify it is reachable.
 
-        Any existing client is closed first. The new client is built in a
-        local variable and only assigned to instance state after the ping
-        and index creation both succeed, so a failed (re)connect never
-        leaves a half-initialized client behind, and repeated/retried calls
-        never leak multiple Motor clients.
+        Any existing client is closed first. Client construction, the ping,
+        and index creation are all inside the same protected block, and the
+        new client is only assigned to instance state after every step
+        succeeds -- so a failed (re)connect never leaves a half-initialized
+        client behind, and repeated/retried calls never leak multiple Motor
+        clients.
         """
         self._close_current_client()
-
-        new_client: AsyncIOMotorClient = AsyncIOMotorClient(
-            self._mongo_url,
-            serverSelectionTimeoutMS=8000,
-            tz_aware=True,
-            tzinfo=timezone.utc,
-        )
+        new_client: Optional[AsyncIOMotorClient] = None
 
         try:
+            new_client = AsyncIOMotorClient(
+                self._mongo_url,
+                serverSelectionTimeoutMS=8000,
+                tz_aware=True,
+                tzinfo=timezone.utc,
+            )
+
             # Fails fast with a clear error if MongoDB is unreachable, without
             # ever leaking the connection string.
             await new_client.admin.command("ping")
 
             users = new_client[self._database_name]["users"]
             await users.create_index("user_id", unique=True)
-        except Exception as error:  # noqa: BLE001 - sanitize before re-raising
-            new_client.close()
-            raise RuntimeError("Failed to connect to the database.") from error
+        except Exception:  # noqa: BLE001 - sanitize before re-raising
+            if new_client is not None:
+                new_client.close()
+
+            self._client = None
+            self._users = None
+
+            # The original Motor/PyMongo exception (and its text, which may
+            # contain the connection string, hostname, or credentials) is
+            # deliberately not chained or logged.
+            raise RuntimeError("Failed to connect to the database.") from None
 
         self._client = new_client
         self._users = users

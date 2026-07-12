@@ -56,11 +56,38 @@ async def help_command(client: Client, message: Message) -> None:
             reply_markup=get_help_keyboard(),
         )
     except (RPCError, ValueError, TypeError, OSError) as error:
-        log.warning("Failed to send START_PIC on /help, falling back to text: %s", error)
-        await message.reply_text(
-            get_help_caption(),
-            reply_markup=get_help_keyboard(),
+        log.warning(
+            "Photo response failed on /help; using text fallback (%s).",
+            type(error).__name__,
         )
+        try:
+            await message.reply_text(
+                get_help_caption(),
+                reply_markup=get_help_keyboard(),
+            )
+        except (RPCError, ValueError, TypeError, OSError) as fallback_error:
+            log.warning(
+                "Text fallback also failed on /help (%s).",
+                type(fallback_error).__name__,
+            )
+
+
+async def safe_answer_callback(
+    callback_query: CallbackQuery,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    """Acknowledge a callback query, never letting the acknowledgment itself
+    raise. This is what stops Telegram's client-side loading spinner, so it
+    must succeed independently of whatever else the handler does.
+    """
+    try:
+        await callback_query.answer(text=text, show_alert=show_alert)
+    except RPCError as error:
+        log.warning("Could not answer callback query (%s).", type(error).__name__)
+    except (ValueError, TypeError, OSError) as error:
+        log.warning("Could not answer callback query (%s).", type(error).__name__)
 
 
 async def _edit_menu_message(
@@ -73,8 +100,10 @@ async def _edit_menu_message(
 
     Uses caption editing for photo messages and text editing for the text
     fallback, never mixing the two. A no-op edit (``MessageNotModified``) is
-    treated as harmless; any other edit failure is logged (without exposing
-    secrets) but does not stop the bot or send a duplicate message.
+    treated as harmless; any other edit failure (Telegram error or a local
+    formatting/input error) is logged by exception class only -- never the
+    full message, which could contain internal detail -- and never stops
+    the bot or sends a duplicate message.
     """
     try:
         if message.photo:
@@ -83,28 +112,30 @@ async def _edit_menu_message(
             await message.edit_text(caption_or_text, reply_markup=keyboard)
     except MessageNotModified:
         pass
-    except RPCError as error:
-        log.warning("Failed to edit menu message: %s", error)
+    except (RPCError, ValueError, TypeError, OSError, AttributeError) as error:
+        log.warning("Could not edit menu message (%s).", type(error).__name__)
 
 
 @Client.on_callback_query(filters.regex("^open_help$"))
 async def open_help_callback(client: Client, callback_query: CallbackQuery) -> None:
     if is_maintenance_blocked(callback_query.from_user.id):
-        await callback_query.answer(MAINTENANCE_ALERT_TEXT, show_alert=True)
+        await safe_answer_callback(callback_query, MAINTENANCE_ALERT_TEXT, show_alert=True)
         return
 
     message = callback_query.message
 
     if message is None:
-        await callback_query.answer(MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
         return
 
+    # Answer first to stop the loading spinner immediately; the menu edit
+    # that follows is best-effort and must not block or duplicate this.
+    await safe_answer_callback(callback_query)
     await _edit_menu_message(
         message,
         caption_or_text=get_help_caption(),
         keyboard=get_help_keyboard(),
     )
-    await callback_query.answer()
 
 
 @Client.on_callback_query(filters.regex("^back_start$"))
@@ -113,20 +144,22 @@ async def back_start_callback(client: Client, callback_query: CallbackQuery) -> 
     from plugins.start import get_start_caption, get_start_keyboard
 
     if is_maintenance_blocked(callback_query.from_user.id):
-        await callback_query.answer(MAINTENANCE_ALERT_TEXT, show_alert=True)
+        await safe_answer_callback(callback_query, MAINTENANCE_ALERT_TEXT, show_alert=True)
         return
 
     message = callback_query.message
 
     if message is None:
-        await callback_query.answer(MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
         return
 
     caption = get_start_caption(callback_query.from_user, client.bot_name)
 
+    # Answer first to stop the loading spinner immediately; the menu edit
+    # that follows is best-effort and must not block or duplicate this.
+    await safe_answer_callback(callback_query)
     await _edit_menu_message(
         message,
         caption_or_text=caption,
         keyboard=get_start_keyboard(),
     )
-    await callback_query.answer()

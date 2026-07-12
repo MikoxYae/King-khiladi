@@ -61,5 +61,14 @@ async def start_command(client: Client, message: Message) -> None:
             reply_markup=keyboard,
         )
     except (RPCError, ValueError, TypeError, OSError) as error:
-        log.warning("Failed to send START_PIC on /start, falling back to text: %s", error)
-        await message.reply_text(caption, reply_markup=keyboard)
+        log.warning(
+            "Photo response failed on /start; using text fallback (%s).",
+            type(error).__name__,
+        )
+        try:
+            await message.reply_text(caption, reply_markup=keyboard)
+        except (RPCError, ValueError, TypeError, OSError) as fallback_error:
+            log.warning(
+                "Text fallback also failed on /start (%s).",
+                type(fallback_error).__name__,
+            )

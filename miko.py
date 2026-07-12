@@ -18,7 +18,6 @@ from typing import Optional
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
-from pyrogram.errors import RPCError
 
 import config
 from database.db import close_database, connect_database
@@ -52,11 +51,18 @@ class MikoBot(Client):
         self.bot_name: str = ""
         self.is_started: bool = False
 
-    async def start(self) -> None:
+    async def start(self) -> "MikoBot":
         await super().start()
         self.is_started = True
 
-        me = await self.get_me()
+        # Pyrogram's Client.start() already fetches and caches this via
+        # get_me() internally (self.me) -- reuse it instead of making a
+        # second, redundant request. Only fall back to an explicit
+        # get_me() call if self.me is unexpectedly unavailable.
+        me = self.me
+        if me is None:
+            me = await self.get_me()
+
         self.bot_id = me.id
         self.bot_username = me.username or ""
         self.bot_name = me.first_name or "Bot"
@@ -64,6 +70,7 @@ class MikoBot(Client):
         log.info("Logged in as %s (id: %s)", self.bot_name, self.bot_id)
 
         await self._send_startup_log()
+        return self
 
     async def stop(self, *args, **kwargs) -> None:
         try:
@@ -98,8 +105,16 @@ class MikoBot(Client):
             # The client already defaults to ParseMode.HTML; no explicit
             # parse_mode is passed here.
             await self.send_message(config.LOG_CHANNEL, text)
-        except (RPCError, ValueError, TypeError) as error:
-            log.warning("Could not send startup message to LOG_CHANNEL: %s", error)
+        except Exception as error:  # noqa: BLE001 - fully optional, best-effort only
+            # Deliberately broad: this is an optional convenience log and
+            # must never stop the bot, regardless of failure type (Telegram
+            # error, network/OSError, timeout, etc.). Only the exception
+            # class is logged -- the message text could contain chat,
+            # connection, host, or network details.
+            log.warning(
+                "Could not send the optional startup log (%s).",
+                type(error).__name__,
+            )
 
 
 async def _connect_database_with_retry() -> None:
@@ -112,9 +127,14 @@ async def _connect_database_with_retry() -> None:
             await connect_database()
             log.info("Connected to MongoDB.")
             return
-        except Exception as error:  # noqa: BLE001 - top-level startup guard
+        except Exception:  # noqa: BLE001 - top-level startup guard
+            # The original exception (and its text, which may contain a
+            # MongoDB hostname or other connection details) is deliberately
+            # not chained or logged here -- only a sanitized message.
             if attempt == attempts:
-                raise RuntimeError("Could not connect to MongoDB after retrying.") from error
+                raise RuntimeError(
+                    "Could not connect to MongoDB after retrying."
+                ) from None
             log.warning(
                 "MongoDB connection attempt %s/%s failed, retrying in %ss.",
                 attempt,
@@ -159,7 +179,15 @@ async def main() -> None:
         await app.start()
         log.info("Bot is running. Press Ctrl+C to stop.")
         await stop_event.wait()
+    except RuntimeError as error:
+        # Raised by _connect_database_with_retry() / Database.connect() as a
+        # deliberately sanitized message -- log it as-is (no traceback, no
+        # chained cause) so no MongoDB URI/host detail can leak.
+        log.error("Startup failed: %s", error)
+        raise
     except Exception:
+        # Unexpected programming errors are not database-related and may be
+        # logged with a full traceback to aid debugging.
         log.exception("Startup failed.")
         raise
     finally:
