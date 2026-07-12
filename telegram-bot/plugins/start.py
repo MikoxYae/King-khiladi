@@ -6,7 +6,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, 
 
 import config
 from database.db import add_user
-from utils import is_maintenance_blocked, safe_first_name, safe_last_name, safe_mention, safe_username
+from utils import is_maintenance_blocked, safe_mention
 
 
 def get_start_caption(user: User, bot_name: str) -> str:
@@ -36,9 +36,9 @@ async def start_command(client: Client, message: Message) -> None:
     try:
         await add_user(
             user_id=user.id,
-            first_name=safe_first_name(user),
-            last_name=safe_last_name(user),
-            username=safe_username(user),
+            first_name=user.first_name or "",
+            last_name=user.last_name,
+            username=user.username,
             mention=safe_mention(user),
         )
     except RuntimeError as error:

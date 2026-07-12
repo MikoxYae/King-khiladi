@@ -11,10 +11,10 @@ A Telegram bot built with Python and Pyrogram, designed to run on a Linux VPS.
 ## Project structure
 
 ```
-telegram-bot/
+President/
 ├── miko.py              Application entry point
 ├── config.py            Environment-based configuration and validation
-├── utils.py             Shared helpers (safe mentions, owner check, maintenance check)
+├── utils.py             Shared helpers (safe mention, owner check, maintenance check)
 ├── requirements.txt     Python dependencies
 ├── .env.example         Placeholder environment variables
 ├── .gitignore
@@ -69,8 +69,8 @@ python3 miko.py
 sudo apt update
 sudo apt install -y python3 python3-pip python3-venv git
 
-git clone <repository-url>
-cd <repository-folder>
+git clone https://github.com/MikoxYae/President.git
+cd President
 
 python3 -m venv venv
 source venv/bin/activate
@@ -96,9 +96,9 @@ After=network.target
 [Service]
 Type=simple
 User=your-linux-user
-WorkingDirectory=/path/to/repository-folder
-EnvironmentFile=/path/to/repository-folder/.env
-ExecStart=/path/to/repository-folder/venv/bin/python3 miko.py
+WorkingDirectory=/path/to/President
+EnvironmentFile=/path/to/President/.env
+ExecStart=/path/to/President/venv/bin/python3 miko.py
 Restart=on-failure
 RestartSec=5
 
@@ -106,7 +106,7 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-Replace `your-linux-user` and `/path/to/repository-folder` with your actual values, then run:
+Replace `your-linux-user` and `/path/to/President` with your actual values, then run:
 
 ```
 sudo systemctl daemon-reload
@@ -140,6 +140,6 @@ Detach with `Ctrl+A` then `D`. Reattach later with `screen -r miko-bot`.
 
 ## Notes
 
-- The bot uses long polling through `Client.run()`-equivalent startup in `miko.py`. It does not run a web server and does not require Flask, FastAPI, Uvicorn, or Gunicorn.
+- The bot uses long polling. It does not run a web server and does not require Flask, FastAPI, Uvicorn, or Gunicorn.
 - Bot identity (ID, username, first name) is fetched automatically at startup via `get_me()` and is never hardcoded.
 - There is no admin list. Only `OWNER_ID` receives owner-level treatment (e.g. bypassing maintenance mode).

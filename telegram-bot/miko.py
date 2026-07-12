@@ -48,9 +48,11 @@ class MikoBot(Client):
         self.bot_id: int = 0
         self.bot_username: str = ""
         self.bot_name: str = ""
+        self.is_started: bool = False
 
     async def start(self) -> None:
         await super().start()
+        self.is_started = True
 
         me = await self.get_me()
         self.bot_id = me.id
@@ -63,6 +65,7 @@ class MikoBot(Client):
 
     async def stop(self, *args, **kwargs) -> None:
         await super().stop(*args, **kwargs)
+        self.is_started = False
 
     async def _send_startup_log(self) -> None:
         if not config.LOG_CHANNEL:
@@ -112,7 +115,7 @@ async def main() -> None:
 
     app = MikoBot()
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
 
     def _handle_shutdown_signal() -> None:
@@ -137,10 +140,11 @@ async def main() -> None:
         raise
     finally:
         log.info("Shutting down.")
-        try:
-            await app.stop()
-        except Exception:  # noqa: BLE001 - best-effort shutdown
-            log.exception("Error while stopping the Telegram client.")
+        if app.is_started:
+            try:
+                await app.stop()
+            except Exception:  # noqa: BLE001 - best-effort shutdown
+                log.exception("Error while stopping the Telegram client.")
         try:
             await close_database()
             log.info("MongoDB connection closed.")

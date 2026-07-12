@@ -1,7 +1,6 @@
 """Small reusable helpers shared across plugins."""
 
 from html import escape
-from typing import Optional
 
 from pyrogram.types import User
 
@@ -12,24 +11,12 @@ def safe_mention(user: User) -> str:
     """Build a safe HTML mention link for a user.
 
     Never trusts first_name/last_name/username as raw HTML -- everything is
-    escaped before being embedded in a tag.
+    escaped before being embedded in a tag. This escaped value is for
+    display purposes only (e.g. captions) -- it must never be written back
+    into the database as the user's stored profile fields.
     """
     name = escape(user.first_name or "there")
     return f'<a href="tg://user?id={user.id}">{name}</a>'
-
-
-def safe_first_name(user: User) -> str:
-    return escape(user.first_name or "there")
-
-
-def safe_last_name(user: User) -> Optional[str]:
-    if not user.last_name:
-        return None
-    return escape(user.last_name)
-
-
-def safe_username(user: User) -> Optional[str]:
-    return user.username or None
 
 
 def is_owner(user_id: int) -> bool:
