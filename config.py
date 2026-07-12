@@ -26,7 +26,7 @@ def get_int_env(name: str, default: int = 0) -> int:
         ) from error
 
 
-API_ID = get_int_env("API_ID", "32947515")
+API_ID = get_int_env("API_ID", 32947515)
 API_HASH = os.getenv("API_HASH", "cc73af06049861e86e404ddd1fc6da35").strip()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8623020985:AAH75F8ub3oJYdCMPYji-QeQM0OhqBUy4Ks").strip()
 
