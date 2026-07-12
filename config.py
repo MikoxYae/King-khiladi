@@ -26,39 +26,27 @@ def get_int_env(name: str, default: int = 0) -> int:
         ) from error
 
 
-API_ID = get_int_env("API_ID")
-API_HASH = os.getenv("API_HASH", "").strip()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+API_ID = get_int_env("API_ID", "32947515")
+API_HASH = os.getenv("API_HASH", "cc73af06049861e86e404ddd1fc6da35").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8623020985:AAH75F8ub3oJYdCMPYji-QeQM0OhqBUy4Ks").strip()
 
-OWNER_ID = get_int_env("OWNER_ID")
+OWNER_ID = get_int_env("OWNER_ID", "7778005218")
 
-MONGO_URL = os.getenv("MONGO_URL", "").strip()
-DATABASE_NAME = os.getenv(
-    "DATABASE_NAME",
-    "MikoClientBot",
-).strip() or "MikoClientBot"
+MONGO_URL = os.getenv("MONGO_URL", "mongodb+srv://Payal:Aloksingh@payal.jv2kwch.mongodb.net/?appName=Payal").strip()
+DATABASE_NAME = os.getenv("DATABASE_NAME","MikoClientBot",).strip()
 
-LOG_CHANNEL = get_int_env("LOG_CHANNEL")
+LOG_CHANNEL = get_int_env("LOG_CHANNEL", "-1004441544932")
 
-DEFAULT_START_PIC = (
-    "https://graph.org/file/"
-    "1489725d1d2f2014046a6-e1e6eb71799939cc1b.jpg"
-)
+DEFAULT_START_PIC = ("https://graph.org/file/""1489725d1d2f2014046a6-e1e6eb71799939cc1b.jpg")
 
-START_PIC = (
-    os.getenv("START_PIC", "").strip()
-    or DEFAULT_START_PIC
-)
+START_PIC = (os.getenv("START_PIC", "").strip()or DEFAULT_START_PIC)
 
 SESSION_NAME = "MikoBot"
 COMMAND_PREFIXES = ["/", "!", "."]
 WORKERS = 50
 AUTO_DELETE_TIME = 300
 
-MAINTENANCE_MODE = (
-    os.getenv("MAINTENANCE_MODE", "False").strip().lower()
-    in {"true", "1", "yes", "on"}
-)
+MAINTENANCE_MODE = (os.getenv("MAINTENANCE_MODE", "False").strip().lower()in {"true", "1", "yes", "on"})
 
 MAINTENANCE_TEXT = """
 <b>ʙᴏᴛ ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴜɴᴅᴇʀ ᴍᴀɪɴᴛᴇɴᴀɴᴄᴇ.</b>
