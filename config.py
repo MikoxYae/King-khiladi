@@ -101,6 +101,15 @@ PAYMENT_ORDER_TTL_MINUTES = max(get_int_env("PAYMENT_ORDER_TTL_MINUTES", 15), 1)
 PAYMENT_MAX_CONCURRENCY = max(get_int_env("PAYMENT_MAX_CONCURRENCY", 5), 1)
 ADMIN_SESSION_TTL_MINUTES = max(get_int_env("ADMIN_SESSION_TTL_MINUTES", 15), 1)
 
+# Seconds to wait before retrying an order after a provider-confirmed txn_failure.
+# A single txn_failure does not permanently fail the order; it keeps retrying
+# at this interval until the order expires, at which point it moves to "review".
+PAYMENT_FAILURE_RETRY_SECONDS = max(get_int_env("PAYMENT_FAILURE_RETRY_SECONDS", 60), 10)
+
+# Minutes that a "review" order remains eligible for background rechecking
+# after it was moved to review (provider unavailable or unresolved at expiry).
+PAYMENT_REVIEW_GRACE_MINUTES = max(get_int_env("PAYMENT_REVIEW_GRACE_MINUTES", 60), 5)
+
 
 def validate_config() -> None:
     """Validate required configuration values.

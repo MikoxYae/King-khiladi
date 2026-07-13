@@ -13,6 +13,17 @@ Status values:
   review         -- needs staff attention (ambiguous provider state at expiry)
   order_mismatch -- provider returned a different order ID (terminal)
   amount_mismatch -- provider amount did not match the order amount (terminal)
+
+Provider failure tracking (pending orders only)
+-----------------------------------------------
+  provider_failure_streak    -- consecutive txn_failure responses from provider
+  first_provider_failure_at  -- when the first txn_failure was recorded
+  last_provider_failure_at   -- when the most recent txn_failure was recorded
+
+A single txn_failure does not mark the order as failed; the streak is
+incremented and the order stays pending, retrying until expiry. At expiry,
+any order with a non-zero streak (or a fresh failure) moves to "review"
+rather than "expired" so staff can investigate.
 """
 
 import secrets
@@ -129,6 +140,13 @@ async def create_order(*, user_id: int, product: dict[str, Any], plan: dict[str,
             "consecutive_errors": 0,
             "last_checked_at": None,
             "last_error_type": None,
+            # Provider failure streak: counts consecutive txn_failure responses.
+            # Incremented by record_provider_failure; reset to 0 on any
+            # non-failure provider response. A non-zero streak at expiry moves
+            # the order to "review" instead of "expired".
+            "provider_failure_streak": 0,
+            "first_provider_failure_at": None,
+            "last_provider_failure_at": None,
             "chat_id": None,
             "message_id": None,
             "fulfilled": False,
@@ -183,6 +201,23 @@ async def list_due_pending_orders(limit: int = 50) -> list[dict[str, Any]]:
         raise RuntimeError("Failed to list due orders.") from error
 
 
+async def list_due_review_orders(limit: int = 50) -> list[dict[str, Any]]:
+    """Review orders whose next scheduled check is due now.
+
+    These are orders that were unresolved at expiry (provider unavailable or
+    txn_failure streak) and need a fresh provider check. Background rechecking
+    continues within the review grace period.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        cursor = _orders().find(
+            {"status": "review", "next_check_at": {"$lte": now}}
+        ).limit(limit)
+        return await cursor.to_list(length=limit)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list due review orders.") from error
+
+
 async def list_expired_pending_orders(limit: int = 100) -> list[dict[str, Any]]:
     now = datetime.now(timezone.utc)
     try:
@@ -202,6 +237,72 @@ async def list_unfulfilled_paid_orders(limit: int = 50) -> list[dict[str, Any]]:
         raise RuntimeError("Failed to list unfulfilled paid orders.") from error
 
 
+async def record_provider_failure(
+    order_object_id: ObjectId,
+    *,
+    provider_status: Optional[str] = None,
+    next_check_at: datetime,
+) -> None:
+    """Record a provider-confirmed failure without marking the order as failed.
+
+    Increments ``provider_failure_streak`` and updates the failure timestamps.
+    The order remains ``pending`` so polling continues until expiry, at which
+    point the streak is used to decide whether to expire or move to review.
+
+    This must only be called for ``pending`` orders.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        # Step 1: set first_provider_failure_at only if it hasn't been set yet.
+        await _orders().update_one(
+            {"_id": order_object_id, "status": "pending", "first_provider_failure_at": None},
+            {"$set": {"first_provider_failure_at": now}},
+        )
+        # Step 2: update the streak and other failure fields unconditionally.
+        await _orders().update_one(
+            {"_id": order_object_id, "status": "pending"},
+            {
+                "$set": {
+                    "provider_status": provider_status,
+                    "last_provider_failure_at": now,
+                    "last_checked_at": now,
+                    "next_check_at": next_check_at,
+                    "updated_at": now,
+                },
+                "$inc": {
+                    "provider_failure_streak": 1,
+                    "check_attempts": 1,
+                },
+            },
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to record provider failure.") from error
+
+
+async def schedule_review_recheck(
+    order_object_id: ObjectId,
+    *,
+    next_check_at: datetime,
+) -> None:
+    """Update the next check time for a review order.
+
+    Called by the background monitor after a non-paid provider response
+    so the order is retried at the configured review retry interval.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        await _orders().update_one(
+            {"_id": order_object_id, "status": "review"},
+            {"$set": {
+                "next_check_at": next_check_at,
+                "last_checked_at": now,
+                "updated_at": now,
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to schedule review recheck.") from error
+
+
 async def mark_expired(order_object_id: ObjectId) -> bool:
     """Atomically move a still-pending order to expired. Returns False if it
     was already claimed (paid) by a concurrent check -- callers must treat
@@ -216,26 +317,74 @@ async def mark_expired(order_object_id: ObjectId) -> bool:
     return result.modified_count > 0
 
 
-async def mark_as_review(order_object_id: ObjectId, *, reason: str) -> bool:
-    """Move a pending order to 'review' when the provider is temporarily
-    unavailable at expiry -- neither confirmed paid nor confirmed unpaid."""
+async def mark_as_review(
+    order_object_id: ObjectId,
+    *,
+    reason: str,
+    next_check_at: Optional[datetime] = None,
+) -> bool:
+    """Move a pending order to 'review' when the provider result is unresolved.
+
+    Used at expiry when the provider is temporarily unavailable, or when the
+    provider returned a failure status -- staff must verify and activate or
+    refund manually. The order is scheduled for background rechecking at
+    ``next_check_at`` (defaults to now so the first recheck runs immediately).
+    """
+    now = datetime.now(timezone.utc)
+    fields: dict[str, Any] = {
+        "status": "review",
+        "last_error_type": reason,
+        "updated_at": now,
+        "next_check_at": next_check_at if next_check_at is not None else now,
+    }
     try:
         result = await _orders().update_one(
             {"_id": order_object_id, "status": "pending"},
-            {"$set": {
-                "status": "review",
-                "last_error_type": reason,
-                "updated_at": datetime.now(timezone.utc),
-            }},
+            {"$set": fields},
         )
     except PyMongoError as error:
         raise RuntimeError("Failed to mark order for review.") from error
     return result.modified_count > 0
 
 
+async def move_failed_to_review_for_recheck(
+    order_object_id: ObjectId,
+    *,
+    reason: str = "owner_recovery",
+) -> bool:
+    """Owner-only recovery: move a failed order back to review for a fresh check.
+
+    Only eligible when ``status == "failed"`` and ``provider_status == "txn_failure"``.
+    The order is immediately queued for background rechecking (``next_check_at = now``).
+    The caller must verify eligibility and owner identity before calling this.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        result = await _orders().update_one(
+            {
+                "_id": order_object_id,
+                "status": "failed",
+                "provider_status": "txn_failure",
+            },
+            {"$set": {
+                "status": "review",
+                "last_error_type": reason,
+                "next_check_at": now,
+                "updated_at": now,
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to move order to review for recheck.") from error
+    return result.modified_count > 0
+
+
 async def mark_as_failed(order_object_id: ObjectId, *, provider_status: Optional[str] = None) -> bool:
     """Mark an order as permanently failed (provider confirmed failure).
-    Stop all further polling."""
+    Stop all further polling.
+
+    Only transitions from ``pending`` -- never from ``review`` or other states,
+    as those are handled separately.
+    """
     try:
         result = await _orders().update_one(
             {"_id": order_object_id, "status": "pending"},
@@ -255,7 +404,7 @@ async def mark_as_order_mismatch(order_object_id: ObjectId) -> bool:
     Stop polling -- this order requires staff review."""
     try:
         result = await _orders().update_one(
-            {"_id": order_object_id, "status": "pending"},
+            {"_id": order_object_id, "status": {"$in": ["pending", "review"]}},
             {"$set": {
                 "status": "order_mismatch",
                 "last_error_type": "order_id_mismatch",
@@ -271,7 +420,7 @@ async def mark_as_amount_mismatch(order_object_id: ObjectId) -> bool:
     """Mark an order where the provider amount did not match. Stop polling."""
     try:
         result = await _orders().update_one(
-            {"_id": order_object_id, "status": "pending"},
+            {"_id": order_object_id, "status": {"$in": ["pending", "review"]}},
             {"$set": {
                 "status": "amount_mismatch",
                 "last_error_type": "amount_mismatch",
@@ -331,12 +480,12 @@ async def claim_as_paid(
     payment_reference: Optional[str],
     provider_status: Optional[str],
 ) -> Optional[dict[str, Any]]:
-    """Atomically transition a pending order to paid.
+    """Atomically transition a pending or review order to paid.
 
-    Returns the updated document, or ``None`` if it was no longer pending
-    (already paid/expired by a concurrent check) -- callers must treat
-    ``None`` as 'someone else already handled this order', never retry
-    fulfillment in that case.
+    Returns the updated document, or ``None`` if it was no longer in an
+    active state (already paid/expired/failed by a concurrent check) --
+    callers must treat ``None`` as 'someone else already handled this order',
+    never retry fulfillment in that case.
     """
     now = datetime.now(timezone.utc)
     fields: dict[str, Any] = {
@@ -354,7 +503,7 @@ async def claim_as_paid(
 
     try:
         return await _orders().find_one_and_update(
-            {"_id": order_object_id, "status": "pending"},
+            {"_id": order_object_id, "status": {"$in": ["pending", "review"]}},
             {"$set": fields},
             return_document=ReturnDocument.AFTER,
         )
@@ -397,6 +546,8 @@ async def try_acquire_check_lease(order_object_id: ObjectId) -> bool:
 
     This prevents a manual button press and the background monitor from
     running two provider checks on the same order concurrently.
+
+    Works for both ``pending`` and ``review`` status orders.
     """
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=MANUAL_CHECK_RATE_LIMIT_SECONDS)
@@ -404,7 +555,7 @@ async def try_acquire_check_lease(order_object_id: ObjectId) -> bool:
         result = await _orders().update_one(
             {
                 "_id": order_object_id,
-                "status": "pending",
+                "status": {"$in": ["pending", "review"]},
                 "$or": [
                     {"last_checked_at": None},
                     {"last_checked_at": {"$lte": cutoff}},

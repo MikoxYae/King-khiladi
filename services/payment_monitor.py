@@ -18,11 +18,18 @@ Key design guarantees
   does not match the local order, the order is moved to ``order_mismatch`` and
   polling stops.
 - **Amount validation**: exact Decimal comparison with normalization (30 == 30.00).
+- **txn_failure policy**: a single provider ``failed`` response does NOT
+  permanently fail the order. The failure streak is incremented and the order
+  stays ``pending``, retrying at ``PAYMENT_FAILURE_RETRY_SECONDS`` until expiry.
+  At expiry, any order with a non-zero failure streak (or a fresh failure)
+  moves to ``review`` rather than ``expired`` so staff can investigate.
 - **Final check before expiry**: before marking an order expired, the provider
-  is queried one last time. If the provider is temporarily unavailable, the
-  order is moved to ``review`` rather than silently expired.
-- **Permanent failure**: a provider-confirmed ``failed`` status stops polling and
-  updates the order to terminal status.
+  is queried one last time. If the provider is temporarily unavailable or
+  confirms failure, the order is moved to ``review``.
+- **Review order rechecking**: orders in ``review`` status are periodically
+  rechecked within the grace period (``PAYMENT_REVIEW_GRACE_MINUTES``). A
+  paid response from a review recheck proceeds through the normal fulfillment
+  path. Non-paid responses reschedule the next recheck.
 - **QR message editing**: on paid, expired, failed, order-mismatch -- the stored
   QR-code message (chat_id / message_id) is edited in place. Falls back to a
   new DM if the edit fails.
@@ -103,10 +110,11 @@ class PaymentMonitor:
     async def _run_once(self) -> None:
         current_settings = await settings.get_settings()
         api_key: Optional[str] = current_settings.get("payment_api_key")
+        merchant: Optional[str] = current_settings.get("payment_merchant") or None
 
         # Expiry check always runs, even without an api_key, since some orders
         # may need to be moved to "review" state when the provider is unconfigured.
-        await self._expire_stale_orders(api_key=api_key)
+        await self._expire_stale_orders(api_key=api_key, merchant=merchant)
 
         if not api_key:
             # Payments are disabled/unconfigured -- leave pending orders alone
@@ -115,30 +123,51 @@ class PaymentMonitor:
             return
 
         due_orders = await orders.list_due_pending_orders(limit=200)
-        if not due_orders:
+        due_review_orders = await orders.list_due_review_orders(limit=50)
+
+        if not due_orders and not due_review_orders:
             return
 
-        log.info("Payment monitor: checking %d due order(s).", len(due_orders))
+        total = len(due_orders) + len(due_review_orders)
+        log.info(
+            "Payment monitor: checking %d pending + %d review order(s).",
+            len(due_orders),
+            len(due_review_orders),
+        )
 
         semaphore = asyncio.Semaphore(config.PAYMENT_MAX_CONCURRENCY)
 
-        async def _bounded_check(order: dict[str, Any]) -> None:
+        async def _bounded_check_pending(order: dict[str, Any]) -> None:
             async with semaphore:
                 try:
-                    await self._check_one_order(order, api_key=api_key)
+                    await self._check_one_order(order, api_key=api_key, merchant=merchant)
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 - isolate per-order failures
                     log.exception(
-                        "Unexpected error checking order %s; remaining orders continue.",
+                        "Unexpected error checking pending order %s; remaining orders continue.",
                         order.get("order_id"),
                     )
 
-        # return_exceptions=True ensures one bad order task never aborts the gather.
-        results = await asyncio.gather(
-            *(_bounded_check(order) for order in due_orders),
-            return_exceptions=True,
+        async def _bounded_check_review(order: dict[str, Any]) -> None:
+            async with semaphore:
+                try:
+                    await self._check_one_review_order(order, api_key=api_key, merchant=merchant)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - isolate per-order failures
+                    log.exception(
+                        "Unexpected error checking review order %s; remaining orders continue.",
+                        order.get("order_id"),
+                    )
+
+        tasks = (
+            [_bounded_check_pending(order) for order in due_orders]
+            + [_bounded_check_review(order) for order in due_review_orders]
         )
+
+        # return_exceptions=True ensures one bad order task never aborts the gather.
+        results = await asyncio.gather(*tasks, return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 log.error("Unhandled exception from monitor gather: %s", result)
@@ -147,39 +176,43 @@ class PaymentMonitor:
     # Expiry handling
     # ------------------------------------------------------------------
 
-    async def _expire_stale_orders(self, *, api_key: Optional[str]) -> None:
+    async def _expire_stale_orders(
+        self, *, api_key: Optional[str], merchant: Optional[str] = None
+    ) -> None:
         """Expire pending orders past their TTL.
 
         Before expiring each order, the provider is queried once more:
-        - Provider says paid  → process as paid (payment arrived at the last moment).
-        - Provider temporarily unavailable → move to ``review`` (staff must check).
-        - Provider says not paid / not configured → mark expired.
+        - Provider says paid   → process as paid (payment arrived at the last moment).
+        - Provider says failed or temporarily unavailable → move to ``review``.
+        - Provider says not paid (pending/not_found) with no prior streak → mark expired.
         """
         expired_orders = await orders.list_expired_pending_orders(limit=200)
         for order in expired_orders:
             try:
-                await self._handle_expiry(order, api_key=api_key)
+                await self._handle_expiry(order, api_key=api_key, merchant=merchant)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - isolate per-order failures
                 log.exception("Error handling expiry for order %s.", order.get("order_id"))
 
-    async def _handle_expiry(self, order: dict[str, Any], *, api_key: Optional[str]) -> None:
+    async def _handle_expiry(
+        self, order: dict[str, Any], *, api_key: Optional[str], merchant: Optional[str] = None
+    ) -> None:
         if api_key and self._api_client.is_open:
-            result = await self._api_client.check_status(order["order_id"], api_key=api_key)
+            result = await self._api_client.check_status(
+                order["order_id"], api_key=api_key, merchant=merchant
+            )
 
             if result.outcome == "paid":
-                # Payment arrived just as the order was expiring -- process it normally.
+                # Payment arrived just as the order was expiring -- process normally.
                 await self._validate_and_claim(order, result)
                 return
 
-            if result.outcome == "error":
-                # Provider temporarily unavailable -- move to review rather than
-                # expire so staff can confirm or refund manually.
-                moved = await orders.mark_as_review(
-                    order["_id"],
-                    reason=result.error_type or "provider_unavailable_at_expiry",
-                )
+            if result.outcome in ("failed", "error"):
+                # Provider confirmed failure OR temporarily unavailable.
+                # Either way, staff must check -- move to review.
+                reason = result.raw_status_text or result.error_type or "unresolved_at_expiry"
+                moved = await orders.mark_as_review(order["_id"], reason=reason)
                 if moved:
                     await self._edit_or_send(
                         order,
@@ -189,7 +222,22 @@ class PaymentMonitor:
                         "ᴏᴜʀ ᴛᴇᴀᴍ ᴡɪʟʟ ᴄʜᴇᴄᴋ ᴀɴᴅ ᴀᴄᴛɪᴠᴀᴛᴇ ɪᴛ ᴍᴀɴᴜᴀʟʟʏ.</b>",
                     )
                 return
-            # outcome is "pending", "not_found", or "failed" -- fall through to expire.
+
+            # outcome is "pending" or "not_found" -- check the failure streak.
+            # If the order had prior txn_failures, treat as unresolved and review.
+            if order.get("provider_failure_streak", 0) > 0:
+                reason = "unresolved_failure_streak_at_expiry"
+                moved = await orders.mark_as_review(order["_id"], reason=reason)
+                if moved:
+                    await self._edit_or_send(
+                        order,
+                        "<b>ᴘᴀʏᴍᴇɴᴛ ᴜɴᴅᴇʀ ʀᴇᴠɪᴇᴡ</b>\n\n"
+                        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                        "<b>ᴡᴇ ᴄᴏᴜʟᴅ ɴᴏᴛ ᴠᴇʀɪғʏ ʏᴏᴜʀ ᴘᴀʏᴍᴇɴᴛ ʀɪɢʜᴛ ɴᴏᴡ. "
+                        "ᴏᴜʀ ᴛᴇᴀᴍ ᴡɪʟʟ ᴄʜᴇᴄᴋ ᴀɴᴅ ᴀᴄᴛɪᴠᴀᴛᴇ ɪᴛ ᴍᴀɴᴜᴀʟʟʏ.</b>",
+                    )
+                return
+            # fall through to expire
 
         moved = await orders.mark_expired(order["_id"])
         if moved:
@@ -201,11 +249,15 @@ class PaymentMonitor:
             )
 
     # ------------------------------------------------------------------
-    # Per-order check
+    # Per-order check (pending)
     # ------------------------------------------------------------------
 
-    async def _check_one_order(self, order: dict[str, Any], *, api_key: str) -> None:
-        result = await self._api_client.check_status(order["order_id"], api_key=api_key)
+    async def _check_one_order(
+        self, order: dict[str, Any], *, api_key: str, merchant: Optional[str] = None
+    ) -> None:
+        result = await self._api_client.check_status(
+            order["order_id"], api_key=api_key, merchant=merchant
+        )
 
         log.info(
             "Payment monitor: order %s → outcome=%r status=%r error=%r.",
@@ -220,15 +272,10 @@ class PaymentMonitor:
             return
 
         if result.outcome == "failed":
-            # Provider confirmed permanent failure -- stop polling.
-            moved = await orders.mark_as_failed(order["_id"], provider_status=result.raw_status_text)
-            if moved:
-                await self._edit_or_send(
-                    order,
-                    "<b>ᴘᴀʏᴍᴇɴᴛ ғᴀɪʟᴇᴅ</b>\n\n"
-                    f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
-                    "<b>ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ ғʀᴏᴍ ᴛʜᴇ ʙᴜʏ ᴍᴇɴᴜ.</b>",
-                )
+            # Provider reports failure -- do NOT mark as failed yet.
+            # Track the streak and keep polling until expiry, at which point
+            # the expiry handler will move the order to "review".
+            await self._record_pending_failure(order, result)
             return
 
         # "pending" / "not_found" → valid provider response, reset error counter.
@@ -241,6 +288,67 @@ class PaymentMonitor:
             reset_consecutive_errors=not is_error,
             increment_consecutive_errors=is_error,
         )
+
+    async def _record_pending_failure(
+        self, order: dict[str, Any], result: PaymentStatusResult
+    ) -> None:
+        """Record a transient txn_failure and reschedule (stay pending)."""
+        next_check_at = (
+            datetime.now(timezone.utc)
+            + timedelta(seconds=config.PAYMENT_FAILURE_RETRY_SECONDS)
+        )
+        await orders.record_provider_failure(
+            order["_id"],
+            provider_status=result.raw_status_text,
+            next_check_at=next_check_at,
+        )
+        log.info(
+            "Payment monitor: order %s → provider failure recorded (streak+1), staying pending.",
+            order["order_id"],
+        )
+
+    # ------------------------------------------------------------------
+    # Per-order check (review)
+    # ------------------------------------------------------------------
+
+    async def _check_one_review_order(
+        self, order: dict[str, Any], *, api_key: str, merchant: Optional[str] = None
+    ) -> None:
+        """Recheck a review order. If paid, fulfil it. Otherwise reschedule.
+
+        Review orders remain in review regardless of the provider response
+        unless the provider confirms payment. Staff must ultimately resolve
+        them manually when no paid response arrives within the grace period.
+        """
+        result = await self._api_client.check_status(
+            order["order_id"], api_key=api_key, merchant=merchant
+        )
+
+        log.info(
+            "Payment monitor: review order %s → outcome=%r status=%r.",
+            order["order_id"],
+            result.outcome,
+            result.raw_status_text,
+        )
+
+        if result.outcome == "paid":
+            await self._validate_and_claim(order, result)
+            return
+
+        # Non-paid: keep in review and reschedule within the grace period.
+        grace_deadline = (
+            order.get("updated_at", datetime.now(timezone.utc))
+            + timedelta(minutes=config.PAYMENT_REVIEW_GRACE_MINUTES)
+        )
+        now = datetime.now(timezone.utc)
+        if now < grace_deadline:
+            next_check_at = now + timedelta(seconds=config.PAYMENT_FAILURE_RETRY_SECONDS)
+            await orders.schedule_review_recheck(order["_id"], next_check_at=next_check_at)
+        else:
+            log.info(
+                "Payment monitor: review order %s has exceeded grace period; leaving for staff.",
+                order["order_id"],
+            )
 
     # ------------------------------------------------------------------
     # Payment validation + claiming
@@ -333,7 +441,7 @@ class PaymentMonitor:
         )
         await self._edit_or_send(
             claimed,
-            "<b>✅ ᴘᴀʏᴍᴇɴᴛ ᴠᴇʀɪғɪᴇᴅ</b>\n\n"
+            "<b>ᴘᴀʏᴍᴇɴᴛ ᴠᴇʀɪғɪᴇᴅ</b>\n\n"
             f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(claimed['order_id'])}</b>\n"
             f"<b>ᴘʀᴏᴅᴜᴄᴛ: {safe_text(claimed['product_name'])}</b>\n"
             f"<b>ᴘʟᴀɴ: {safe_text(claimed['plan_name'])}</b>\n"

@@ -41,18 +41,20 @@ class ParseStatusResponseTests(unittest.TestCase):
         self.assertEqual(result.outcome, "pending")
         self.assertEqual(result.error_type, "unrecognized_response_shape")
 
-    def test_boolean_success_true_alone_is_paid_fallback(self) -> None:
-        """boolean success=True alone is accepted as a fallback "paid" signal
-        when no recognized string status field is present.
+    def test_boolean_success_true_alone_is_NOT_paid_fail_closed(self) -> None:
+        """boolean success=True alone must NOT be treated as proof of payment.
 
-        The provider OpenAPI schema is empty so we cannot rule out that some
-        integrations signal payment only via this field.  The parser logs a
-        warning and returns "paid" so auto-activation still works.  Operators
-        should add the correct string-status field to _STATUS_FIELD_CANDIDATES
-        once real response examples are available.
+        The provider OpenAPI schema is completely empty -- no field names or
+        value enumerations are defined.  A generic success flag without a
+        recognized string status field is insufficient evidence of a completed
+        transaction.  The parser must fail closed to "pending" and log a
+        warning so the operator can provide a real response sample.
+        Activating on ambiguous evidence would cause fraudulent activations.
         """
         result = parse_status_response({"success": True})
-        self.assertEqual(result.outcome, "paid")
+        # Must NOT be "paid" -- insufficient evidence.
+        self.assertEqual(result.outcome, "pending")
+        self.assertEqual(result.error_type, "success_bool_only_unconfirmed")
 
     def test_boolean_success_false_is_pending_not_failed(self) -> None:
         # A False "success" flag alone is not a recognized failure signal --
@@ -62,6 +64,17 @@ class ParseStatusResponseTests(unittest.TestCase):
 
     def test_unparseable_amount_is_ignored_not_raised(self) -> None:
         result = parse_status_response({"status": "success", "amount": "not-a-number"})
+        self.assertEqual(result.outcome, "paid")
+        self.assertIsNone(result.provider_amount)
+
+    def test_malformed_amount_dict_is_ignored_not_raised(self) -> None:
+        """A dict or list where an amount is expected must be silently ignored."""
+        result = parse_status_response({"status": "success", "amount": {"nested": "dict"}})
+        self.assertEqual(result.outcome, "paid")
+        self.assertIsNone(result.provider_amount)
+
+    def test_malformed_amount_list_is_ignored_not_raised(self) -> None:
+        result = parse_status_response({"status": "success", "amount": [1, 2, 3]})
         self.assertEqual(result.outcome, "paid")
         self.assertIsNone(result.provider_amount)
 
@@ -158,6 +171,18 @@ class ParseStatusResponseTests(unittest.TestCase):
         self.assertIsNotNone(result.provider_amount)
         self.assertEqual(result.provider_amount.normalize(), Decimal("199"))
 
+    def test_txn_failure_status_maps_to_failed(self) -> None:
+        """txn_failure (provider-confirmed failure) must map to outcome='failed'."""
+        result = parse_status_response({"status": "txn_failure"})
+        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(result.raw_status_text, "txn_failure")
+
+    def test_failed_outcome_includes_raw_status_text(self) -> None:
+        """raw_status_text must be set on a failed outcome for streak records."""
+        result = parse_status_response({"status": "failure"})
+        self.assertEqual(result.outcome, "failed")
+        self.assertIsNotNone(result.raw_status_text)
+
     # -----------------------------------------------------------------
     # Currency mismatch tests
     # -----------------------------------------------------------------
@@ -221,6 +246,13 @@ class PaymentApiClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_check_without_open_returns_error_not_raises(self) -> None:
         client = PaymentApiClient()
         result = await client.check_status("ORDER-1", api_key="fake-key")
+        self.assertEqual(result.outcome, "error")
+        self.assertEqual(result.error_type, "session_not_open")
+
+    async def test_check_without_open_with_merchant_returns_error_not_raises(self) -> None:
+        """merchant parameter must not affect the error path when session is closed."""
+        client = PaymentApiClient()
+        result = await client.check_status("ORDER-1", api_key="fake-key", merchant="merchant-id")
         self.assertEqual(result.outcome, "error")
         self.assertEqual(result.error_type, "session_not_open")
 

@@ -35,13 +35,15 @@ Paid / pending / failed values
     operates FAIL-CLOSED:
 
     - Only an explicit, known string in ``_SUCCESS_STATUS_VALUES`` triggers
-      "paid". No boolean ``{"success": true}`` alone is treated as proof
-      unless no recognized string field is present (see boolean fallback).
+      "paid". Boolean ``{"success": true}`` alone is NOT treated as proof of
+      payment — the official contract does not define this field and a generic
+      success flag is insufficient evidence of a completed transaction.
     - Any other shape → "pending" (keep polling; never activate on ambiguity).
 
 Merchant
 --------
-    Optional per spec. No merchant setting is required.
+    Optional per spec. Passed as the ``merchant`` query parameter when the
+    operator has configured ``payment_merchant`` in Settings.
 
 ``PaymentApiClient`` owns one shared ``aiohttp.ClientSession`` for the lifetime
 of the payment monitor so connections are reused across all status checks.
@@ -205,24 +207,24 @@ def parse_status_response(payload: Any) -> PaymentStatusResult:
         return PaymentStatusResult(outcome="pending", raw_status_text=status_text)
 
     # --- Fallback: no recognized string status found ---
-    # Some APIs signal success only via a boolean ``success`` field.
-    # We accept this as "paid" when the field is explicitly True but log a
-    # warning so operators know the integration relies on an undocumented field.
+    # A boolean ``success`` field alone is NOT treated as proof of payment.
+    # The official contract does not define this field, and generic success
+    # flags are insufficient evidence. Fail closed and log so operators can
+    # diagnose the response shape and add the correct field to the candidates.
     top_level_success = payload.get("success")
     if top_level_success is True:
         log.warning(
             "Payment API: no recognized string status field found; "
-            "falling back to boolean success=true. "
+            "boolean success=true present but NOT treated as paid (fail-closed). "
             "Response keys: %s. "
-            "Add the correct status field name to _STATUS_FIELD_CANDIDATES.",
+            "Provide a redacted paid response sample so the correct status field "
+            "name can be added to _STATUS_FIELD_CANDIDATES.",
             sorted(search.keys()),
         )
         return PaymentStatusResult(
-            outcome="paid",
-            payment_reference=reference_str,
-            provider_amount=provider_amount,
-            provider_order_id=provider_order_id_str,
-            raw_status_text="success_boolean",
+            outcome="pending",
+            raw_status_text=None,
+            error_type="success_bool_only_unconfirmed",
         )
 
     # Unrecognized or absent status -- log so operators can diagnose.
@@ -274,21 +276,40 @@ class PaymentApiClient:
     def is_open(self) -> bool:
         return self._session is not None and not self._session.closed
 
-    async def check_status(self, order_id: str, *, api_key: str) -> PaymentStatusResult:
+    async def check_status(
+        self,
+        order_id: str,
+        *,
+        api_key: str,
+        merchant: Optional[str] = None,
+    ) -> PaymentStatusResult:
         """Query the payment-status API for one order using the shared session.
 
         Never raises for ordinary HTTP/network conditions -- callers always
         receive a normalized :class:`PaymentStatusResult`.  The full request
         URL (which contains the api_key in the query string) is never logged.
+
+        Parameters
+        ----------
+        order_id:
+            The local order ID to check.
+        api_key:
+            Payment provider API key. Never logged.
+        merchant:
+            Optional merchant identifier. When configured in Settings, sent as
+            the ``merchant`` query parameter. Never logged.
         """
         if not self.is_open:
             log.warning("PaymentApiClient.check_status called without an open session.")
             return PaymentStatusResult(outcome="error", error_type="session_not_open")
 
         url = f"{config.PAYMENT_API_BASE_URL}/status/{order_id}"
+        params: dict[str, str] = {"api_key": api_key}
+        if merchant:
+            params["merchant"] = merchant
 
         try:
-            async with self._session.get(url, params={"api_key": api_key}) as response:
+            async with self._session.get(url, params=params) as response:
                 if response.status == 404:
                     return PaymentStatusResult(outcome="not_found", error_type="http_404")
 

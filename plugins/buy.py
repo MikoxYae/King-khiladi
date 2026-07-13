@@ -1,39 +1,59 @@
 """Buy flow: product catalog -> plan selection -> UPI QR checkout.
 
-Manual payment check (Req 13)
-------------------------------
-The ``pay_check_callback`` now actually invokes the payment provider, with the
-same validation pipeline as the background monitor (amount, order-ID, reference
-reuse), instead of just re-reading the local status.  Rate-limiting via an
-atomic check lease prevents concurrent manual + background checks on the same
-order.
+Manual payment check
+---------------------
+The ``pay_check_callback`` invokes the payment provider using the same
+validation pipeline as the background monitor (amount, order-ID, reference
+reuse).  Rate-limiting via an atomic check lease prevents concurrent manual
++ background checks on the same order.
 
-QR caption (Req 24)
+txn_failure policy
 -------------------
-The QR message caption now includes a plan duration line and the order expiry
-time (UTC) so the buyer knows how long they have to pay.
+A single ``failed`` provider response does NOT permanently fail the order.
+The failure streak is incremented and the order stays pending.  Only at
+expiry does a non-zero failure streak move the order to ``review``.
+The manual check follows the same policy: a failed provider response yields
+an "not detected yet" message to the buyer and reschedules the next check.
 
-Support button (Req 23)
------------------------
-The Support button in the QR message is an ``InlineKeyboardButton`` with a
-direct ``url=`` argument (no extra callback) when a support URL is configured.
-If no support URL is configured, no Support button is shown.
+Review orders
+-------------
+Manual Check Payment works for both ``pending`` and ``review`` orders so
+that buyers can trigger a fresh provider check on orders that are under
+staff review.
 
-QR buffer lifecycle (Req 25)
------------------------------
-The ``BytesIO`` buffer returned by ``make_qr()`` is always closed in a
-``try/finally`` block, regardless of whether ``send_photo`` succeeds or fails.
+QR caption
+-----------
+Includes plan duration and order expiry time so the buyer knows how long
+they have to pay.
+
+Support button
+--------------
+Uses a direct ``url=`` InlineKeyboardButton when a support URL is configured.
+
+QR buffer lifecycle
+--------------------
+The ``BytesIO`` buffer is always closed in a ``try/finally`` block.
+
+/recheckorder command
+----------------------
+Owner-only command to manually requeue a failed order (status=failed,
+provider_status=txn_failure) for a fresh provider check by moving it to
+review status.  Never marks an order as paid; all payment confirmation
+goes through the provider.
 """
 
 import logging
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Optional
 
 from pyrogram import Client, filters
 from pyrogram.errors import RPCError
-from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 import config
 from database import catalog, orders, settings
+from database.admins import is_owner
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, safe_answer_callback
 from services.premium_service import fulfill_paid_order
 from services.qr_service import make_qr
@@ -51,6 +71,7 @@ ORDER_ALREADY_PAID_ALERT_TEXT = "ᴛʜɪs ᴏʀᴅᴇʀ ɪs ᴀʟʀᴇᴀᴅʏ �
 ORDER_EXPIRED_ALERT_TEXT = "ᴛʜɪs ᴏʀᴅᴇʀ ʜᴀs ᴇxᴘɪʀᴇᴅ. ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ."
 CHECK_RATE_LIMITED_ALERT_TEXT = "ᴘʟᴇᴀsᴇ ᴡᴀɪᴛ ᴀ ᴍᴏᴍᴇɴᴛ ʙᴇғᴏʀᴇ ᴄʜᴇᴄᴋɪɴɢ ᴀɢᴀɪɴ."
 ORDER_FAILED_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ᴡᴀs ɴᴏᴛ ᴄᴏᴍᴘʟᴇᴛᴇᴅ. ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ."
+ORDER_UNDER_REVIEW_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ɴᴏᴛ ᴅᴇᴛᴇᴄᴛᴇᴅ ʏᴇᴛ. ᴏᴜʀ ᴛᴇᴀᴍ ɪs ʀᴇᴠɪᴇᴡɪɴɢ ʏᴏᴜʀ ᴏʀᴅᴇʀ."
 
 
 def _plan_label(plan: dict) -> str:
@@ -193,12 +214,8 @@ def _build_qr_caption(order: dict) -> str:
     return "\n".join(parts)
 
 
-def _build_qr_keyboard(order: dict, *, support_url: str | None) -> InlineKeyboardMarkup:
-    """Build the QR message keyboard.
-
-    The Support button uses a direct URL when configured (Req 23), so clicking
-    it opens the URL immediately without an extra callback round-trip.
-    """
+def _build_qr_keyboard(order: dict, *, support_url: Optional[str]) -> InlineKeyboardMarkup:
+    """Build the QR message keyboard."""
     rows = [
         [InlineKeyboardButton("ᴄʜᴇᴄᴋ ᴘᴀʏᴍᴇɴᴛ", callback_data=f"pay:check:{order['lookup_code']}")],
     ]
@@ -214,7 +231,7 @@ async def _send_payment_qr(
     order: dict,
     upi_id: str,
     payee_name: str,
-    support_url: str | None,
+    support_url: Optional[str],
 ) -> None:
     caption = _build_qr_caption(order)
     keyboard = _build_qr_keyboard(order, support_url=support_url)
@@ -242,13 +259,15 @@ async def _send_payment_qr(
 
 @Client.on_callback_query(filters.regex(r"^pay:check:([0-9a-f]{8})$"))
 async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> None:
-    """Manual payment check: actually queries the provider, not just local state.
+    """Manual payment check: queries the provider, not just local state.
 
     Guards:
     - Owner check (callback_query.from_user.id == order.user_id).
     - Rate-limit via atomic check lease (15-second minimum between checks).
     - Same amount / order-ID / reference-reuse validation as the background monitor.
-    - Uses the shared PaymentApiClient from client.payment_api_client.
+    - txn_failure policy: a failed provider response records the streak and
+      keeps the order pending, identical to the background monitor policy.
+    - Works for both ``pending`` and ``review`` status orders.
     """
     if callback_query.message is None:
         await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
@@ -268,16 +287,18 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
     if status in ("expired", "failed", "order_mismatch", "amount_mismatch"):
         await safe_answer_callback(callback_query, ORDER_EXPIRED_ALERT_TEXT, show_alert=True)
         return
-    if status != "pending":
+    if status not in ("pending", "review"):
         await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
         return
 
-    # Load settings for api_key + support URL.
+    # Load settings for api_key + merchant + support URL.
     current_settings = await settings.get_settings()
     api_key = current_settings.get("payment_api_key")
     if not api_key:
         await safe_answer_callback(callback_query, PAYMENTS_DISABLED_ALERT_TEXT, show_alert=True)
         return
+
+    merchant = current_settings.get("payment_merchant") or None
 
     # Get the shared HTTP client from the bot.
     api_client = getattr(client, "payment_api_client", None)
@@ -293,15 +314,35 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
 
     await safe_answer_callback(callback_query)
 
-    result = await api_client.check_status(order["order_id"], api_key=api_key)
+    result = await api_client.check_status(order["order_id"], api_key=api_key, merchant=merchant)
 
     if result.outcome == "failed":
-        await orders.mark_as_failed(order["_id"], provider_status=result.raw_status_text)
-        await safe_answer_callback(callback_query, ORDER_FAILED_ALERT_TEXT, show_alert=True)
+        # txn_failure policy: record streak and stay pending.
+        # Never permanently mark as failed on a single provider failure.
+        next_check_at = (
+            datetime.now(timezone.utc)
+            + timedelta(seconds=config.PAYMENT_FAILURE_RETRY_SECONDS)
+        )
+        if status == "pending":
+            await orders.record_provider_failure(
+                order["_id"],
+                provider_status=result.raw_status_text,
+                next_check_at=next_check_at,
+            )
+        # For review orders, the provider confirming failure still keeps them in review.
+        await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
+        return
+
+    if result.outcome == "error":
+        await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
         return
 
     if result.outcome != "paid":
-        await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
+        # "pending" or "not_found"
+        if status == "review":
+            await safe_answer_callback(callback_query, ORDER_UNDER_REVIEW_ALERT_TEXT, show_alert=True)
+        else:
+            await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
         return
 
     # Provider says paid -- run the same validation pipeline as the monitor.
@@ -366,3 +407,62 @@ async def buy_support_callback(client: Client, callback_query: CallbackQuery) ->
     except RPCError as error:
         log.warning("Could not open support link (%s).", type(error).__name__)
         await safe_answer_callback(callback_query)
+
+
+@Client.on_message(
+    filters.private & filters.command(["recheckorder"], prefixes=config.COMMAND_PREFIXES),
+)
+async def recheck_order_command(client: Client, message: Message) -> None:
+    """Owner-only: requeue a failed order (txn_failure) for a fresh provider check.
+
+    Moves status=failed + provider_status=txn_failure to review with
+    next_check_at=now so the background monitor picks it up immediately.
+    Never marks any order as paid -- all payment confirmation goes through
+    the provider API.
+    """
+    if message.from_user is None:
+        return
+
+    # Owner only.
+    if not await is_owner(message.from_user.id):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply_text(
+            "<b>ᴜsᴀɢᴇ: /recheckorder &lt;order_id&gt;</b>\n\n"
+            "<b>ᴏɴʟʏ ᴏʀᴅᴇʀs ᴡɪᴛʜ sᴛᴀᴛᴜs=ғᴀɪʟᴇᴅ ᴀɴᴅ ᴘʀᴏᴠɪᴅᴇʀ_sᴛᴀᴛᴜs=ᴛxɴ_ғᴀɪʟᴜʀᴇ ᴀʀᴇ ᴇʟɪɢɪʙʟᴇ.</b>"
+        )
+        return
+
+    order_id = parts[1].strip()
+    order = await orders.get_order_by_order_id(order_id)
+
+    if order is None:
+        await message.reply_text(f"<b>ᴏʀᴅᴇʀ ɴᴏᴛ ғᴏᴜɴᴅ: {safe_text(order_id)}</b>")
+        return
+
+    current_status = order.get("status")
+    current_provider_status = order.get("provider_status")
+
+    if current_status != "failed" or current_provider_status != "txn_failure":
+        await message.reply_text(
+            f"<b>ᴏʀᴅᴇʀ {safe_text(order_id)} ɪs ɴᴏᴛ ᴇʟɪɢɪʙʟᴇ ғᴏʀ ʀᴇᴄʜᴇᴄᴋ.</b>\n"
+            f"<b>sᴛᴀᴛᴜs: {safe_text(current_status or 'unknown')}</b>\n"
+            f"<b>ᴘʀᴏᴠɪᴅᴇʀ: {safe_text(current_provider_status or 'none')}</b>\n\n"
+            "<b>ᴏɴʟʏ sᴛᴀᴛᴜs=ғᴀɪʟᴇᴅ ᴡɪᴛʜ ᴘʀᴏᴠɪᴅᴇʀ=ᴛxɴ_ғᴀɪʟᴜʀᴇ ɪs ᴇʟɪɢɪʙʟᴇ.</b>"
+        )
+        return
+
+    moved = await orders.move_failed_to_review_for_recheck(order["_id"])
+    if not moved:
+        await message.reply_text(
+            f"<b>ᴄᴏᴜʟᴅ ɴᴏᴛ ʀᴇϙᴜᴇᴜᴇ ᴏʀᴅᴇʀ {safe_text(order_id)}. ɪᴛ ᴍᴀʏ ʜᴀᴠᴇ ᴀʟʀᴇᴀᴅʏ ʙᴇᴇɴ ᴄʜᴀɴɢᴇᴅ.</b>"
+        )
+        return
+
+    await message.reply_text(
+        f"<b>ᴏʀᴅᴇʀ {safe_text(order_id)} ᴍᴏᴠᴇᴅ ᴛᴏ ʀᴇᴠɪᴇᴡ ᴀɴᴅ ϙᴜᴇᴜᴇᴅ ғᴏʀ ɪᴍᴍᴇᴅɪᴀᴛᴇ ʀᴇᴄʜᴇᴄᴋ.</b>\n\n"
+        "<b>ᴛʜᴇ ʙᴀᴄᴋɢʀᴏᴜɴᴅ ᴍᴏɴɪᴛᴏʀ ᴡɪʟʟ ʀᴇ-ϙᴜᴇʀʏ ᴛʜᴇ ᴘʀᴏᴠɪᴅᴇʀ sʜᴏʀᴛʟʏ.\n"
+        "ɴᴏ ᴏʀᴅᴇʀ ᴡᴀs ᴍᴀʀᴋᴇᴅ ᴀs ᴘᴀɪᴅ — ᴄᴏɴғɪʀᴍᴀᴛɪᴏɴ ʀᴇϙᴜɪʀᴇs ᴛʜᴇ ᴘʀᴏᴠɪᴅᴇʀ.</b>"
+    )

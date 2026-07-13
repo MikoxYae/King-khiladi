@@ -3,8 +3,10 @@
 Focus areas:
 - Monitor lifecycle (start/stop idempotency, fresh _stopping event on restart).
 - Consecutive errors and backoff in _reschedule.
+- txn_failure streak policy: failures stay pending, not permanently failed.
+- Review order rechecking: paid → fulfill; non-paid → reschedule.
 - Per-order exception isolation (one bad order must not abort the tick).
-- Final-check logic: provider unavailable → review, provider paid → fulfill.
+- Final-check logic: provider unavailable/failed → review, provider paid → fulfill.
 """
 
 import asyncio
@@ -160,6 +162,339 @@ class BackoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(delta, max_delay, delta=2)
 
 
+class TxnFailureStreakTests(unittest.IsolatedAsyncioTestCase):
+    """txn_failure policy: stay pending on first failure, do not mark as failed."""
+
+    async def test_failed_outcome_calls_record_provider_failure_not_mark_as_failed(self) -> None:
+        """A txn_failure provider response must record the streak and keep the order pending.
+        mark_as_failed must never be called for a single txn_failure.
+        """
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid1",
+            "order_id": "ORD-1",
+            "consecutive_errors": 0,
+            "provider_failure_streak": 0,
+            "user_id": 1,
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="failed", raw_status_text="txn_failure")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.record_provider_failure = AsyncMock()
+            mock_orders.mark_as_failed = AsyncMock()
+
+            await monitor._check_one_order(order, api_key="key")
+
+        mock_orders.record_provider_failure.assert_awaited_once()
+        mock_orders.mark_as_failed.assert_not_awaited()
+
+    async def test_failed_outcome_reschedules_at_failure_retry_interval(self) -> None:
+        """record_provider_failure must receive a next_check_at approximately
+        PAYMENT_FAILURE_RETRY_SECONDS in the future."""
+        import config
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid2",
+            "order_id": "ORD-2",
+            "consecutive_errors": 0,
+            "provider_failure_streak": 0,
+            "user_id": 1,
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="failed", raw_status_text="txn_failure")
+        )
+
+        recorded_next_check = []
+
+        async def _capture_record(order_id, *, provider_status=None, next_check_at):
+            recorded_next_check.append(next_check_at)
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.record_provider_failure = AsyncMock(side_effect=_capture_record)
+            now = datetime.now(timezone.utc)
+            await monitor._check_one_order(order, api_key="key")
+
+        self.assertEqual(len(recorded_next_check), 1)
+        delta = (recorded_next_check[0] - now).total_seconds()
+        self.assertAlmostEqual(delta, config.PAYMENT_FAILURE_RETRY_SECONDS, delta=5)
+
+    async def test_pending_outcome_does_not_call_record_provider_failure(self) -> None:
+        """A pending provider response must never touch the failure streak."""
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid3",
+            "order_id": "ORD-3",
+            "consecutive_errors": 0,
+            "provider_failure_streak": 0,
+            "user_id": 1,
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.record_provider_failure = AsyncMock()
+            mock_orders.schedule_next_check = AsyncMock()
+
+            await monitor._check_one_order(order, api_key="key")
+
+        mock_orders.record_provider_failure.assert_not_awaited()
+
+    async def test_expiry_with_provider_failed_moves_to_review_not_expired(self) -> None:
+        """At expiry, if the final check returns failed, order goes to review.
+
+        This covers the txn_failure at expiry case: even a fresh failure at
+        expiry (no prior streak) moves to review because the payment is
+        unresolved from the provider's perspective.
+        """
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid4",
+            "order_id": "ORD-4",
+            "user_id": 1,
+            "provider_failure_streak": 0,
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="failed", raw_status_text="txn_failure")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.mark_as_review = AsyncMock(return_value=True)
+            mock_orders.mark_expired = AsyncMock()
+
+            await monitor._handle_expiry(order, api_key="key")
+
+        mock_orders.mark_as_review.assert_awaited_once()
+        mock_orders.mark_expired.assert_not_awaited()
+
+    async def test_expiry_with_prior_streak_and_pending_response_moves_to_review(self) -> None:
+        """At expiry, if provider returns pending but the order had prior
+        txn_failures (streak > 0), move to review rather than expire."""
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid5",
+            "order_id": "ORD-5",
+            "user_id": 1,
+            "provider_failure_streak": 3,  # had prior txn_failures
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.mark_as_review = AsyncMock(return_value=True)
+            mock_orders.mark_expired = AsyncMock()
+
+            await monitor._handle_expiry(order, api_key="key")
+
+        mock_orders.mark_as_review.assert_awaited_once()
+        mock_orders.mark_expired.assert_not_awaited()
+
+    async def test_expiry_with_no_streak_and_pending_response_marks_expired(self) -> None:
+        """At expiry, if provider returns pending with no prior streak, expire normally."""
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid6",
+            "order_id": "ORD-6",
+            "user_id": 1,
+            "provider_failure_streak": 0,
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.mark_as_review = AsyncMock(return_value=True)
+            mock_orders.mark_expired = AsyncMock(return_value=True)
+
+            await monitor._handle_expiry(order, api_key="key")
+
+        mock_orders.mark_expired.assert_awaited_once()
+        mock_orders.mark_as_review.assert_not_awaited()
+
+
+class ReviewOrderRecheckTests(unittest.IsolatedAsyncioTestCase):
+    """Part 02: background rechecking of review orders."""
+
+    async def test_review_order_paid_response_triggers_validate_and_claim(self) -> None:
+        """A paid provider response for a review order must proceed through
+        the normal fulfillment pipeline."""
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid_rev1",
+            "order_id": "ORD-REV-1",
+            "user_id": 1,
+            "status": "review",
+            "updated_at": datetime.now(timezone.utc) - timedelta(minutes=5),
+            "amount": 199,
+            "chat_id": None,
+            "message_id": None,
+            "product_name": "Product",
+            "plan_name": "Plan",
+            "is_lifetime": False,
+            "duration_days": 30,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(
+                outcome="paid",
+                payment_reference="TXN-REV-1",
+                raw_status_text="success",
+            )
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.fulfill_paid_order", new_callable=AsyncMock):
+            mock_orders.is_payment_reference_used = AsyncMock(return_value=False)
+            mock_orders.claim_as_paid = AsyncMock(return_value=order)
+            mock_orders.mark_as_order_mismatch = AsyncMock()
+            mock_orders.mark_as_amount_mismatch = AsyncMock()
+
+            await monitor._check_one_review_order(order, api_key="key")
+
+        mock_orders.claim_as_paid.assert_awaited_once()
+
+    async def test_review_order_pending_response_schedules_recheck(self) -> None:
+        """A non-paid provider response for a review order within the grace period
+        must schedule the next recheck, not mark as expired or failed."""
+        import config
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid_rev2",
+            "order_id": "ORD-REV-2",
+            "user_id": 1,
+            "status": "review",
+            "updated_at": datetime.now(timezone.utc),  # just moved to review
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.schedule_review_recheck = AsyncMock()
+            mock_orders.mark_expired = AsyncMock()
+            mock_orders.mark_as_failed = AsyncMock()
+
+            await monitor._check_one_review_order(order, api_key="key")
+
+        mock_orders.schedule_review_recheck.assert_awaited_once()
+        mock_orders.mark_expired.assert_not_awaited()
+        mock_orders.mark_as_failed.assert_not_awaited()
+
+    async def test_review_order_grace_period_exceeded_stops_rescheduling(self) -> None:
+        """After PAYMENT_REVIEW_GRACE_MINUTES, review rechecking stops
+        (leaves it for staff, does not reschedule)."""
+        import config
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid_rev3",
+            "order_id": "ORD-REV-3",
+            "user_id": 1,
+            "status": "review",
+            # updated_at far in the past so grace period is definitely exceeded
+            "updated_at": datetime.now(timezone.utc) - timedelta(hours=24),
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.schedule_review_recheck = AsyncMock()
+
+            await monitor._check_one_review_order(order, api_key="key")
+
+        mock_orders.schedule_review_recheck.assert_not_awaited()
+
+    async def test_run_once_queries_both_pending_and_review_orders(self) -> None:
+        """_run_once must issue checks for both due pending and due review orders."""
+        monitor, _, api_client = _make_monitor()
+
+        pending_order = {"order_id": "PEND-1", "_id": "p1", "consecutive_errors": 0, "user_id": 1}
+        review_order = {
+            "order_id": "REV-1",
+            "_id": "r1",
+            "user_id": 2,
+            "status": "review",
+            "updated_at": datetime.now(timezone.utc),
+        }
+
+        check_pending_calls = []
+        check_review_calls = []
+
+        async def _fake_check_pending(order, *, api_key, merchant=None):
+            check_pending_calls.append(order["order_id"])
+
+        async def _fake_check_review(order, *, api_key, merchant=None):
+            check_review_calls.append(order["order_id"])
+
+        monitor._check_one_order = _fake_check_pending
+        monitor._check_one_review_order = _fake_check_review
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.settings") as mock_settings:
+            mock_settings.get_settings = AsyncMock(return_value={"payment_api_key": "key"})
+            mock_orders.list_expired_pending_orders = AsyncMock(return_value=[])
+            mock_orders.list_due_pending_orders = AsyncMock(return_value=[pending_order])
+            mock_orders.list_due_review_orders = AsyncMock(return_value=[review_order])
+
+            await monitor._run_once()
+
+        self.assertIn("PEND-1", check_pending_calls)
+        self.assertIn("REV-1", check_review_calls)
+
+    async def test_merchant_passed_to_check_status(self) -> None:
+        """When payment_merchant is configured, it must be passed to check_status."""
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid_merchant",
+            "order_id": "ORD-MERCHANT-1",
+            "consecutive_errors": 0,
+            "provider_failure_streak": 0,
+            "user_id": 1,
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.schedule_next_check = AsyncMock()
+
+            await monitor._check_one_order(order, api_key="test-key", merchant="merchant-123")
+
+        api_client.check_status.assert_awaited_once()
+        call_kwargs = api_client.check_status.call_args
+        self.assertEqual(call_kwargs.kwargs.get("merchant"), "merchant-123")
+
+
 class ValidationTests(unittest.IsolatedAsyncioTestCase):
     """Req 7: order-ID cross-check; Req 4: amount mismatch."""
 
@@ -251,13 +586,13 @@ class ValidationTests(unittest.IsolatedAsyncioTestCase):
 class PerOrderIsolationTests(unittest.IsolatedAsyncioTestCase):
     """Req 15: one bad order must not abort the monitoring tick."""
 
-    async def test_exception_in_one_order_does_not_prevent_others(self) -> None:
+    async def test_exception_in_one_pending_order_does_not_prevent_others(self) -> None:
         """gather(return_exceptions=True) means a raising check does not abort siblings."""
         monitor, _, api_client = _make_monitor()
 
         call_log = []
 
-        async def _fake_check(order, *, api_key):
+        async def _fake_check(order, *, api_key, merchant=None):
             if order["order_id"] == "BAD":
                 raise RuntimeError("simulated crash")
             call_log.append(order["order_id"])
@@ -272,11 +607,57 @@ class PerOrderIsolationTests(unittest.IsolatedAsyncioTestCase):
             mock_settings.get_settings = AsyncMock(return_value={"payment_api_key": "key"})
             mock_orders.list_expired_pending_orders = AsyncMock(return_value=[])
             mock_orders.list_due_pending_orders = AsyncMock(return_value=[bad_order, good_order])
+            mock_orders.list_due_review_orders = AsyncMock(return_value=[])
 
             await monitor._run_once()
 
         # GOOD order must have been processed despite BAD order crashing.
         self.assertIn("GOOD", call_log)
+
+    async def test_exception_in_one_review_order_does_not_prevent_pending(self) -> None:
+        """Exception in a review order check must not abort pending order checks."""
+        monitor, _, api_client = _make_monitor()
+
+        call_log = []
+
+        async def _fake_check_pending(order, *, api_key, merchant=None):
+            call_log.append(("pending", order["order_id"]))
+
+        async def _fake_check_review(order, *, api_key, merchant=None):
+            if order["order_id"] == "BAD-REV":
+                raise RuntimeError("simulated crash")
+            call_log.append(("review", order["order_id"]))
+
+        monitor._check_one_order = _fake_check_pending
+        monitor._check_one_review_order = _fake_check_review
+
+        pending_order = {"order_id": "PEND-GOOD", "_id": "p1", "consecutive_errors": 0, "user_id": 1}
+        bad_review = {
+            "order_id": "BAD-REV",
+            "_id": "r1",
+            "user_id": 3,
+            "status": "review",
+            "updated_at": datetime.now(timezone.utc),
+        }
+        good_review = {
+            "order_id": "GOOD-REV",
+            "_id": "r2",
+            "user_id": 4,
+            "status": "review",
+            "updated_at": datetime.now(timezone.utc),
+        }
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.settings") as mock_settings:
+            mock_settings.get_settings = AsyncMock(return_value={"payment_api_key": "key"})
+            mock_orders.list_expired_pending_orders = AsyncMock(return_value=[])
+            mock_orders.list_due_pending_orders = AsyncMock(return_value=[pending_order])
+            mock_orders.list_due_review_orders = AsyncMock(return_value=[bad_review, good_review])
+
+            await monitor._run_once()
+
+        self.assertIn(("pending", "PEND-GOOD"), call_log)
+        self.assertIn(("review", "GOOD-REV"), call_log)
 
 
 if __name__ == "__main__":

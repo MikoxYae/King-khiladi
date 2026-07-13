@@ -95,7 +95,7 @@ class OrdersTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("payment_reference", order_b)
 
     # -----------------------------------------------------------------
-    # New tests
+    # Existing newer tests (preserved)
     # -----------------------------------------------------------------
 
     async def test_consecutive_errors_starts_at_zero(self) -> None:
@@ -212,6 +212,347 @@ class OrdersTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("plan_code", order)
         self.assertIn("product_name", order)
         self.assertIn("plan_name", order)
+
+    # -----------------------------------------------------------------
+    # New tests: provider_failure_streak fields and related functions
+    # -----------------------------------------------------------------
+
+    async def test_new_order_has_provider_failure_streak_zero(self) -> None:
+        """New orders must have provider_failure_streak=0."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        self.assertEqual(order.get("provider_failure_streak", -1), 0)
+
+    async def test_new_order_has_first_provider_failure_at_none(self) -> None:
+        """New orders must have first_provider_failure_at=None."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        self.assertIsNone(order.get("first_provider_failure_at"))
+
+    async def test_new_order_has_last_provider_failure_at_none(self) -> None:
+        """New orders must have last_provider_failure_at=None."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        self.assertIsNone(order.get("last_provider_failure_at"))
+
+    async def test_record_provider_failure_increments_streak(self) -> None:
+        """record_provider_failure must increment provider_failure_streak."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        next_check = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+        await orders.record_provider_failure(
+            order["_id"],
+            provider_status="txn_failure",
+            next_check_at=next_check,
+        )
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["provider_failure_streak"], 1)
+
+    async def test_record_provider_failure_twice_increments_streak_twice(self) -> None:
+        """Each call to record_provider_failure must increment the streak by 1."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        next_check = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+        await orders.record_provider_failure(
+            order["_id"], provider_status="txn_failure", next_check_at=next_check
+        )
+        await orders.record_provider_failure(
+            order["_id"], provider_status="txn_failure", next_check_at=next_check
+        )
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["provider_failure_streak"], 2)
+
+    async def test_record_provider_failure_sets_first_failure_at_once(self) -> None:
+        """first_provider_failure_at must be set on the first failure and not
+        overwritten by subsequent failures."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        next_check = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+        await orders.record_provider_failure(
+            order["_id"], provider_status="txn_failure", next_check_at=next_check
+        )
+        after_first = await orders.get_order_by_order_id(order["order_id"])
+        first_ts = after_first.get("first_provider_failure_at")
+        self.assertIsNotNone(first_ts)
+
+        await orders.record_provider_failure(
+            order["_id"], provider_status="txn_failure", next_check_at=next_check
+        )
+        after_second = await orders.get_order_by_order_id(order["order_id"])
+        # first_provider_failure_at must not have changed.
+        self.assertEqual(after_second.get("first_provider_failure_at"), first_ts)
+
+    async def test_record_provider_failure_sets_last_failure_at(self) -> None:
+        """last_provider_failure_at must be updated on every failure."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        next_check = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+        await orders.record_provider_failure(
+            order["_id"], provider_status="txn_failure", next_check_at=next_check
+        )
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertIsNotNone(refreshed.get("last_provider_failure_at"))
+
+    async def test_record_provider_failure_updates_next_check_at(self) -> None:
+        """record_provider_failure must set next_check_at to the provided value."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        next_check = datetime.now(timezone.utc) + timedelta(seconds=90)
+
+        await orders.record_provider_failure(
+            order["_id"], provider_status="txn_failure", next_check_at=next_check
+        )
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        # next_check_at should be approximately the value we passed.
+        stored = refreshed.get("next_check_at")
+        self.assertIsNotNone(stored)
+        # Allow 1 second of tolerance.
+        self.assertAlmostEqual(
+            stored.timestamp(), next_check.timestamp(), delta=1
+        )
+
+    async def test_record_provider_failure_order_stays_pending(self) -> None:
+        """After record_provider_failure the order must still be 'pending'."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        next_check = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+        await orders.record_provider_failure(
+            order["_id"], provider_status="txn_failure", next_check_at=next_check
+        )
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["status"], "pending")
+
+    async def test_record_provider_failure_does_not_affect_paid_order(self) -> None:
+        """record_provider_failure must only affect pending orders -- not paid ones."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        await orders.claim_as_paid(order["_id"], payment_reference="T1", provider_status="success")
+
+        next_check = datetime.now(timezone.utc) + timedelta(seconds=60)
+        # Must not raise; just silently skip the paid order.
+        await orders.record_provider_failure(
+            order["_id"], provider_status="txn_failure", next_check_at=next_check
+        )
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        # Streak must remain 0 (update didn't match because status != "pending").
+        self.assertEqual(refreshed.get("provider_failure_streak", 0), 0)
+        # Status must still be paid.
+        self.assertEqual(refreshed["status"], "paid")
+
+    # -----------------------------------------------------------------
+    # New tests: claim_as_paid works from "review" status
+    # -----------------------------------------------------------------
+
+    async def test_claim_as_paid_works_from_review_status(self) -> None:
+        """An order in 'review' status must be claimable as paid (background
+        recheck found payment)."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+
+        # Move to review.
+        await orders.mark_as_review(order["_id"], reason="unresolved_at_expiry")
+
+        # Claim as paid from review.
+        claimed = await orders.claim_as_paid(
+            order["_id"], payment_reference="TXN-REV", provider_status="success"
+        )
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["status"], "paid")
+
+    # -----------------------------------------------------------------
+    # New tests: list_due_review_orders
+    # -----------------------------------------------------------------
+
+    async def test_list_due_review_orders_returns_overdue_review_orders(self) -> None:
+        """list_due_review_orders must return review orders with next_check_at in the past."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+
+        # Move to review with next_check_at in the past.
+        past = datetime.now(timezone.utc) - timedelta(seconds=5)
+        await orders.mark_as_review(order["_id"], reason="test", next_check_at=past)
+
+        due = await orders.list_due_review_orders(limit=10)
+        order_ids = [o["order_id"] for o in due]
+        self.assertIn(order["order_id"], order_ids)
+
+    async def test_list_due_review_orders_excludes_future_scheduled(self) -> None:
+        """list_due_review_orders must not return orders whose next_check_at is in the future."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+
+        future = datetime.now(timezone.utc) + timedelta(hours=1)
+        await orders.mark_as_review(order["_id"], reason="test", next_check_at=future)
+
+        due = await orders.list_due_review_orders(limit=10)
+        order_ids = [o["order_id"] for o in due]
+        self.assertNotIn(order["order_id"], order_ids)
+
+    async def test_list_due_review_orders_excludes_pending_orders(self) -> None:
+        """list_due_review_orders must only return review-status orders."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        # order is still pending
+
+        due = await orders.list_due_review_orders(limit=10)
+        order_ids = [o["order_id"] for o in due]
+        self.assertNotIn(order["order_id"], order_ids)
+
+    # -----------------------------------------------------------------
+    # New tests: schedule_review_recheck
+    # -----------------------------------------------------------------
+
+    async def test_schedule_review_recheck_updates_next_check_at(self) -> None:
+        """schedule_review_recheck must update next_check_at for a review order."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        await orders.mark_as_review(order["_id"], reason="test")
+
+        new_check = datetime.now(timezone.utc) + timedelta(seconds=120)
+        await orders.schedule_review_recheck(order["_id"], next_check_at=new_check)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        stored = refreshed.get("next_check_at")
+        self.assertIsNotNone(stored)
+        self.assertAlmostEqual(stored.timestamp(), new_check.timestamp(), delta=1)
+
+    async def test_schedule_review_recheck_does_not_affect_pending_order(self) -> None:
+        """schedule_review_recheck must only match review status orders."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        original_next = order.get("next_check_at")
+
+        new_check = datetime.now(timezone.utc) + timedelta(seconds=120)
+        await orders.schedule_review_recheck(order["_id"], next_check_at=new_check)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        # next_check_at must not have changed.
+        self.assertEqual(refreshed.get("next_check_at"), original_next)
+
+    # -----------------------------------------------------------------
+    # New tests: move_failed_to_review_for_recheck (owner recovery)
+    # -----------------------------------------------------------------
+
+    async def test_move_failed_to_review_for_recheck_eligible_order(self) -> None:
+        """Owner recovery: failed + txn_failure order must move to review."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+
+        # Simulate permanent failure via mark_as_failed with txn_failure status.
+        await orders.mark_as_failed(order["_id"], provider_status="txn_failure")
+
+        moved = await orders.move_failed_to_review_for_recheck(order["_id"])
+        self.assertTrue(moved)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["status"], "review")
+
+    async def test_move_failed_to_review_ineligible_other_provider_status(self) -> None:
+        """Owner recovery must not apply to orders whose provider_status is not txn_failure."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+
+        # Mark as failed with a different provider status.
+        await orders.mark_as_failed(order["_id"], provider_status="cancelled")
+
+        moved = await orders.move_failed_to_review_for_recheck(order["_id"])
+        self.assertFalse(moved)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        # Must remain failed.
+        self.assertEqual(refreshed["status"], "failed")
+
+    async def test_move_failed_to_review_ineligible_pending_order(self) -> None:
+        """Owner recovery must not apply to pending orders (only failed)."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+
+        moved = await orders.move_failed_to_review_for_recheck(order["_id"])
+        self.assertFalse(moved)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["status"], "pending")
+
+    async def test_move_failed_to_review_schedules_immediate_recheck(self) -> None:
+        """After owner recovery, next_check_at must be in the past (immediate)."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        await orders.mark_as_failed(order["_id"], provider_status="txn_failure")
+
+        before = datetime.now(timezone.utc)
+        await orders.move_failed_to_review_for_recheck(order["_id"])
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        next_check = refreshed.get("next_check_at")
+        self.assertIsNotNone(next_check)
+        # next_check_at should be <= now (set to now, queued for immediate check).
+        self.assertLessEqual(next_check, datetime.now(timezone.utc))
+
+    # -----------------------------------------------------------------
+    # New tests: try_acquire_check_lease works for review orders
+    # -----------------------------------------------------------------
+
+    async def test_check_lease_acquired_for_review_order(self) -> None:
+        """try_acquire_check_lease must work for review-status orders too."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        await orders.mark_as_review(order["_id"], reason="test")
+
+        acquired = await orders.try_acquire_check_lease(order["_id"])
+        self.assertTrue(acquired)
+
+    async def test_check_lease_denied_for_review_order_within_window(self) -> None:
+        """Rate-limit must apply to review orders the same as pending."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        await orders.mark_as_review(order["_id"], reason="test")
+
+        first = await orders.try_acquire_check_lease(order["_id"])
+        self.assertTrue(first)
+        second = await orders.try_acquire_check_lease(order["_id"])
+        self.assertFalse(second)
+
+    # -----------------------------------------------------------------
+    # New tests: mark_as_review sets next_check_at
+    # -----------------------------------------------------------------
+
+    async def test_mark_as_review_sets_next_check_at_to_now_by_default(self) -> None:
+        """mark_as_review without explicit next_check_at must set it to now
+        so the order is immediately eligible for background rechecking."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        before = datetime.now(timezone.utc)
+
+        await orders.mark_as_review(order["_id"], reason="test")
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        next_check = refreshed.get("next_check_at")
+        self.assertIsNotNone(next_check)
+        after = datetime.now(timezone.utc)
+        # next_check_at should be between before and after (approximately now).
+        self.assertGreaterEqual(next_check, before - timedelta(seconds=1))
+        self.assertLessEqual(next_check, after + timedelta(seconds=1))
+
+    async def test_mark_as_review_uses_explicit_next_check_at_when_provided(self) -> None:
+        """mark_as_review must use the provided next_check_at when given."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+
+        future = datetime.now(timezone.utc) + timedelta(hours=2)
+        await orders.mark_as_review(order["_id"], reason="test", next_check_at=future)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        stored = refreshed.get("next_check_at")
+        self.assertIsNotNone(stored)
+        self.assertAlmostEqual(stored.timestamp(), future.timestamp(), delta=1)
 
 
 if __name__ == "__main__":
