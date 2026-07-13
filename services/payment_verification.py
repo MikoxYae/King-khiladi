@@ -40,6 +40,7 @@ from decimal import Decimal
 from typing import Any
 
 from services.payment_api import PaymentStatusResult
+from utils import mask_order_id
 
 log = logging.getLogger("miko")
 
@@ -87,15 +88,14 @@ def evaluate_payment_evidence(
         log.warning(
             "Payment evidence: order %s -- provider response has no order ID; "
             "a bare status alone is not sufficient evidence of payment.",
-            order.get("order_id"),
+            mask_order_id(order.get("order_id")),
         )
         return EvidenceVerdict(ok=False, code="missing_order_id")
 
     if result.provider_order_id != order["order_id"]:
         log.error(
-            "Payment evidence: provider order ID %r does not match local order ID %r.",
-            result.provider_order_id,
-            order["order_id"],
+            "Payment evidence: provider order ID does not match local order ID for order %s.",
+            mask_order_id(order["order_id"]),
         )
         return EvidenceVerdict(ok=False, code="order_mismatch")
 
@@ -103,7 +103,7 @@ def evaluate_payment_evidence(
         log.warning(
             "Payment evidence: order %s -- provider response has no amount; "
             "a bare status alone is not sufficient evidence of payment.",
-            order.get("order_id"),
+            mask_order_id(order.get("order_id")),
         )
         return EvidenceVerdict(ok=False, code="missing_amount")
 
@@ -113,7 +113,7 @@ def evaluate_payment_evidence(
             "Payment evidence: provider amount %s does not match order amount %s for %s.",
             result.provider_amount,
             order["amount"],
-            order.get("order_id"),
+            mask_order_id(order.get("order_id")),
         )
         return EvidenceVerdict(ok=False, code="amount_mismatch")
 
@@ -121,7 +121,7 @@ def evaluate_payment_evidence(
         log.warning(
             "Payment evidence: order %s -- provider response has no payment "
             "reference; a bare status alone is not sufficient evidence of payment.",
-            order.get("order_id"),
+            mask_order_id(order.get("order_id")),
         )
         return EvidenceVerdict(ok=False, code="missing_reference")
 

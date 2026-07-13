@@ -52,7 +52,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from pyrogram import Client, filters
-from pyrogram.errors import RPCError
+from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 import config
@@ -62,7 +62,7 @@ from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, safe_a
 from services.payment_verification import evaluate_payment_evidence
 from services.premium_service import fulfill_paid_order
 from services.qr_service import make_qr
-from utils import html_to_plain_text, is_maintenance_blocked, safe_text
+from utils import html_to_plain_text, is_maintenance_blocked, mask_order_id, safe_text
 
 log = logging.getLogger("miko")
 
@@ -79,6 +79,34 @@ ORDER_FAILED_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ᴡᴀs ɴᴏᴛ ᴄᴏᴍᴘʟ�
 ORDER_UNDER_REVIEW_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ɴᴏᴛ ᴅᴇᴛᴇᴄᴛᴇᴅ ʏᴇᴛ. ᴏᴜʀ ᴛᴇᴀᴍ ɪs ʀᴇᴠɪᴇᴡɪɴɢ ʏᴏᴜʀ ᴏʀᴅᴇʀ."
 ORDER_DISCREPANCY_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ᴅɪsᴄʀᴇᴘᴀɴᴄʏ ᴅᴇᴛᴇᴄᴛᴇᴅ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ."
 ORDER_AMOUNT_MISMATCH_ALERT_TEXT = "ᴘᴀɪᴅ ᴀᴍᴏᴜɴᴛ ᴅᴏᴇs ɴᴏᴛ ᴍᴀᴛᴄʜ ᴏʀᴅᴇʀ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ."
+ORDER_REVIEW_EXPIRED_ALERT_TEXT = "ᴏᴜʀ ᴛᴇᴀᴍ ɪs ʜᴀɴᴅʟɪɴɢ ᴛʜɪs ᴏʀᴅᴇʀ ᴅɪʀᴇᴄᴛʟʏ. ɴᴏ ғᴜʀᴛʜᴇʀ ᴀᴜᴛᴏᴍᴀᴛɪᴄ ᴄʜᴇᴄᴋs ᴡɪʟʟ ʀᴜɴ."
+
+# Terminal/no-longer-pollable statuses: the QR message must have its "Check
+# Payment" button removed exactly once, and the manual callback must never
+# call the provider for these again.
+_TERMINAL_UI_TEXT = {
+    "expired": (
+        "<b>ᴘᴀʏᴍᴇɴᴛ ᴡɪɴᴅᴏᴡ ᴇxᴘɪʀᴇᴅ</b>\n\n{order_line}\n\n"
+        "<b>ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ ғʀᴏᴍ ᴛʜᴇ ʙᴜʏ ᴍᴇɴᴜ.</b>"
+    ),
+    "failed": (
+        "<b>ᴘᴀʏᴍᴇɴᴛ ᴡᴀs ɴᴏᴛ ᴄᴏᴍᴘʟᴇᴛᴇᴅ</b>\n\n{order_line}\n\n"
+        "<b>ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ ғʀᴏᴍ ᴛʜᴇ ʙᴜʏ ᴍᴇɴᴜ.</b>"
+    ),
+    "order_mismatch": (
+        "<b>ᴘᴀʏᴍᴇɴᴛ ᴅɪsᴄʀᴇᴘᴀɴᴄʏ</b>\n\n{order_line}\n\n"
+        "<b>ᴀ ᴘᴀʏᴍᴇɴᴛ ᴅɪsᴄʀᴇᴘᴀɴᴄʏ ᴡᴀs ᴅᴇᴛᴇᴄᴛᴇᴅ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.</b>"
+    ),
+    "amount_mismatch": (
+        "<b>ᴘᴀʏᴍᴇɴᴛ ᴀᴍᴏᴜɴᴛ ᴍɪsᴍᴀᴛᴄʜ</b>\n\n{order_line}\n\n"
+        "<b>ᴛʜᴇ ᴘᴀɪᴅ ᴀᴍᴏᴜɴᴛ ᴅɪᴅ ɴᴏᴛ ᴍᴀᴛᴄʜ ᴛʜᴇ ᴏʀᴅᴇʀ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.</b>"
+    ),
+    "review_expired": (
+        "<b>ʀᴇᴠɪᴇᴡ ᴡɪɴᴅᴏᴡ ᴇɴᴅᴇᴅ</b>\n\n{order_line}\n\n"
+        "<b>ᴏᴜʀ ᴛᴇᴀᴍ ᴡɪʟʟ ᴄᴏɴᴛᴀᴄᴛ ʏᴏᴜ ᴅɪʀᴇᴄᴛʟʏ ᴛᴏ ʀᴇsᴏʟᴠᴇ ᴛʜɪs ᴏʀᴅᴇʀ. "
+        "ɴᴏ ғᴜʀᴛʜᴇʀ ᴀᴜᴛᴏᴍᴀᴛɪᴄ ᴄʜᴇᴄᴋs ᴡɪʟʟ ʀᴜɴ.</b>"
+    ),
+}
 
 
 # Small tolerance for clock skew between this process and whatever wrote
@@ -289,6 +317,97 @@ def _build_qr_keyboard(order: dict, *, support_url: Optional[str]) -> InlineKeyb
     return InlineKeyboardMarkup(rows)
 
 
+def _review_grace_expired(order: dict) -> bool:
+    """True when a review order's immutable ``review_deadline_at`` has passed.
+
+    Missing the field (legacy order, or an order that never entered review
+    through the normal transition) is treated as "not expired" rather than
+    guessed at -- guessing wrong here would prematurely cut off a buyer's
+    legitimate recheck window.
+    """
+    deadline = order.get("review_deadline_at")
+    if deadline is None:
+        return False
+    return datetime.now(timezone.utc) >= deadline
+
+
+async def _edit_or_send_status(
+    client: Client,
+    message,
+    order: dict,
+    *,
+    text: str,
+    keyboard: Optional[InlineKeyboardMarkup],
+) -> None:
+    """Edit the QR message caption in place; fall back to sending exactly one
+    new DM only when the edit genuinely fails or no message is available.
+
+    Mirrors ``services.payment_monitor.PaymentMonitor._edit_or_send`` so the
+    manual "Check Payment" callback and the background monitor never disagree
+    about what the buyer sees for the same order. Kept as a parallel
+    implementation (not a shared import) because the manual path always has
+    the triggering ``message`` object on hand and can edit it directly,
+    whereas the monitor never does and always edits by stored chat/message ID.
+    """
+    try:
+        if message is not None and getattr(message, "photo", None):
+            await message.edit_caption(caption=text, reply_markup=keyboard)
+            return
+        if message is not None:
+            await message.edit_text(text, reply_markup=keyboard)
+            return
+    except MessageNotModified:
+        return  # Already shows the right content -- not a duplicate send.
+    except (RPCError, ValueError, TypeError, OSError, AttributeError) as error:
+        log.warning(
+            "Could not edit QR message for user %s (%s); falling back to new message.",
+            order.get("user_id"),
+            type(error).__name__,
+        )
+
+    try:
+        await client.send_message(order["user_id"], text, reply_markup=keyboard)
+    except (RPCError, ValueError, TypeError, OSError) as error:
+        log.warning("Could not send status message to user %s (%s).", order.get("user_id"), type(error).__name__)
+
+
+async def _finalize_terminal_ui(client: Client, message, order: dict, ui_key: str) -> None:
+    """Edit the QR message once a terminal/no-longer-pollable outcome is
+    reached, removing the "Check Payment" button so it can never be pressed
+    (and never trigger another provider call) again."""
+    order_line = f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>"
+    text = _TERMINAL_UI_TEXT[ui_key].format(order_line=order_line)
+    await _edit_or_send_status(client, message, order, text=text, keyboard=None)
+
+
+def _build_verified_caption(order: dict) -> str:
+    """Buyer-facing "Payment Verified" caption shown once fulfillment
+    succeeds -- uses only the order's own snapshot fields."""
+    if order.get("is_lifetime"):
+        duration_line = "<b>ᴠᴀʟɪᴅɪᴛʏ: ʟɪғᴇᴛɪᴍᴇ</b>"
+    else:
+        duration_line = f"<b>ᴠᴀʟɪᴅɪᴛʏ: {order.get('duration_days', '?')} ᴅᴀʏs</b>"
+    activated_str = datetime.now(timezone.utc).strftime("%H:%M UTC, %d %b %Y")
+    return "\n".join([
+        "<b>ᴘᴀʏᴍᴇɴᴛ ᴠᴇʀɪғɪᴇᴅ</b>\n",
+        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>",
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ: {safe_text(order['product_name'])}</b>",
+        f"<b>ᴘʟᴀɴ: {safe_text(order['plan_name'])}</b>",
+        f"<b>ᴀᴍᴏᴜɴᴛ: ₹{order['amount']}</b>",
+        f"<b>ᴀᴄᴛɪᴠᴀᴛᴇᴅ: {activated_str}</b>",
+        duration_line,
+        "\n<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ʜᴀs ʙᴇᴇɴ ᴀᴄᴛɪᴠᴀᴛᴇᴅ.</b>",
+    ])
+
+
+def _build_verified_keyboard(*, support_url: Optional[str]) -> Optional[InlineKeyboardMarkup]:
+    """Only a Support button when configured -- never a "Check Payment"
+    button once the order is verified."""
+    if isinstance(support_url, str) and support_url:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", url=support_url)]])
+    return None
+
+
 async def _send_payment_qr(
     client: Client,
     callback_query: CallbackQuery,
@@ -333,6 +452,19 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
     - txn_failure policy: a failed provider response records the streak and
       keeps the order pending, identical to the background monitor policy.
     - Works for both ``pending`` and ``review`` status orders.
+
+    Single-answer guarantee
+    ------------------------
+    Every code path below answers the callback query exactly once, at its own
+    single terminal point -- there is no early, unconditional answer followed
+    by a second per-branch answer.
+
+    Manual success UI
+    ------------------
+    On successful, fulfilled payment, this callback itself edits the QR
+    message in place (verified details, "Check Payment" button removed,
+    Support kept only if configured) instead of waiting for the background
+    monitor -- the buyer sees the result immediately from the same tap.
     """
     if callback_query.message is None:
         await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
@@ -346,14 +478,32 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
         return
 
     status = order["status"]
+
     if status == "paid":
+        # The message was already edited to the verified state when this
+        # order was claimed -- a stale button press needs only an alert.
         await safe_answer_callback(callback_query, ORDER_ALREADY_PAID_ALERT_TEXT, show_alert=True)
         return
+
     if status in ("expired", "failed", "order_mismatch", "amount_mismatch"):
+        # Make sure the button is gone even if an earlier edit attempt failed
+        # (e.g. the background monitor's edit_or_send fell through to a
+        # fallback DM instead of editing this exact message).
+        await _finalize_terminal_ui(client, callback_query.message, order, status)
         await safe_answer_callback(callback_query, ORDER_EXPIRED_ALERT_TEXT, show_alert=True)
         return
+
     if status not in ("pending", "review"):
         await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
+        return
+
+    # Review orders whose immutable grace deadline has already passed: stop
+    # polling for good and reflect the terminal UI -- never call the
+    # provider again for this order.
+    if status == "review" and _review_grace_expired(order):
+        await orders.clear_review_polling(order["_id"])
+        await _finalize_terminal_ui(client, callback_query.message, order, "review_expired")
+        await safe_answer_callback(callback_query, ORDER_REVIEW_EXPIRED_ALERT_TEXT, show_alert=True)
         return
 
     # Load settings for api_key + merchant + support URL.
@@ -376,8 +526,6 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
     if not lease_acquired:
         await safe_answer_callback(callback_query, CHECK_RATE_LIMITED_ALERT_TEXT, show_alert=True)
         return
-
-    await safe_answer_callback(callback_query)
 
     result = await api_client.check_status(order["order_id"], api_key=api_key, merchant=merchant)
 
@@ -417,19 +565,25 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
     evidence = evaluate_payment_evidence(order, result)
 
     if evidence.code == "order_mismatch":
-        await orders.mark_as_order_mismatch(order["_id"])
+        moved = await orders.mark_as_order_mismatch(order["_id"])
+        if moved:
+            await _finalize_terminal_ui(client, callback_query.message, order, "order_mismatch")
         await safe_answer_callback(callback_query, ORDER_DISCREPANCY_ALERT_TEXT, show_alert=True)
         return
 
     if evidence.code == "amount_mismatch":
-        await orders.mark_as_amount_mismatch(order["_id"])
+        moved = await orders.mark_as_amount_mismatch(order["_id"])
+        if moved:
+            await _finalize_terminal_ui(client, callback_query.message, order, "amount_mismatch")
         await safe_answer_callback(callback_query, ORDER_AMOUNT_MISMATCH_ALERT_TEXT, show_alert=True)
         return
 
     if evidence.code in ("missing_order_id", "missing_amount", "missing_reference"):
         # Insufficient evidence -- never activate on this alone. Move to
         # review (identical policy to the background monitor) so staff can
-        # confirm manually; the buyer just sees "not detected yet".
+        # confirm manually; the buyer just sees "not detected yet". The
+        # "Check Payment" button is deliberately left in place -- the order
+        # is still within its (freshly started) review grace window.
         if status != "review":
             await orders.mark_as_review(
                 order["_id"], reason=f"insufficient_payment_evidence:{evidence.code}"
@@ -454,18 +608,30 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
         return
 
     # The boolean result MUST be checked: a False/exception result means the
-    # order is claimed (status=paid) but NOT fulfilled. The background
-    # monitor's per-tick retry (``_retry_unfulfilled_orders``) will pick this
-    # order up automatically and send the single "activated" notification
-    # once fulfillment actually succeeds -- this callback never claims
-    # activation itself when fulfillment fails.
+    # order is claimed (status=paid) but NOT fulfilled -- the verified UI must
+    # never be shown, and the order stays recoverable (status=paid,
+    # fulfilled=False) for the background monitor's per-tick retry
+    # (``_retry_unfulfilled_orders``), which is idempotent via
+    # ``fulfill_paid_order``'s own ``applied_order_ids`` guard and will send
+    # the single "activated" notification once fulfillment actually succeeds.
     fulfilled = await fulfill_paid_order(client, claimed)
-    if not fulfilled:
+    if fulfilled:
+        support_url = settings.build_support_url(current_settings)
+        await _edit_or_send_status(
+            client,
+            callback_query.message,
+            claimed,
+            text=_build_verified_caption(claimed),
+            keyboard=_build_verified_keyboard(support_url=support_url),
+        )
+        await safe_answer_callback(callback_query)
+    else:
         log.error(
             "Manual check: order %s claimed as paid but membership fulfillment "
             "failed; will retry automatically via the background monitor.",
-            claimed["order_id"],
+            mask_order_id(claimed["order_id"]),
         )
+        await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
 
 
 @Client.on_callback_query(filters.regex("^buy:support$"))

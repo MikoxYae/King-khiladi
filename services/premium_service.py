@@ -36,6 +36,7 @@ from typing import Any
 from bson import ObjectId
 
 from database import memberships, orders
+from utils import mask_order_id
 
 log = logging.getLogger("miko")
 
@@ -91,7 +92,11 @@ async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> bool:
             order_id=order["order_id"],
         )
     except RuntimeError as error:
-        log.error("Failed to activate membership for order %s: %s", order.get("order_id"), error)
+        log.error(
+            "Failed to activate membership for order %s: %s",
+            mask_order_id(order.get("order_id")),
+            error,
+        )
         return False
 
     await orders.mark_fulfilled(order_object_id)

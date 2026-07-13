@@ -554,6 +554,122 @@ class OrdersTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(stored)
         self.assertAlmostEqual(stored.timestamp(), future.timestamp(), delta=1)
 
+    # -----------------------------------------------------------------
+    # New tests: immutable review_started_at / review_deadline_at (Fix 4)
+    # -----------------------------------------------------------------
+
+    async def test_mark_as_review_sets_review_started_and_deadline(self) -> None:
+        """mark_as_review must stamp both review_started_at and
+        review_deadline_at exactly once, PAYMENT_REVIEW_GRACE_MINUTES apart."""
+        import config
+
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        before = datetime.now(timezone.utc)
+
+        await orders.mark_as_review(order["_id"], reason="test")
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        started = refreshed.get("review_started_at")
+        deadline = refreshed.get("review_deadline_at")
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(deadline)
+        self.assertGreaterEqual(started, before - timedelta(seconds=1))
+        self.assertAlmostEqual(
+            (deadline - started).total_seconds(),
+            config.PAYMENT_REVIEW_GRACE_MINUTES * 60,
+            delta=2,
+        )
+
+    async def test_schedule_review_recheck_does_not_move_deadline(self) -> None:
+        """Rechecking a review order must never slide review_deadline_at
+        forward -- the grace window is fixed at the pending -> review
+        transition, not recomputed on every recheck."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        await orders.mark_as_review(order["_id"], reason="test")
+
+        original = await orders.get_order_by_order_id(order["order_id"])
+        original_deadline = original["review_deadline_at"]
+
+        for _ in range(3):
+            await orders.schedule_review_recheck(
+                order["_id"],
+                next_check_at=datetime.now(timezone.utc) + timedelta(seconds=30),
+            )
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["review_deadline_at"], original_deadline)
+
+    async def test_move_failed_to_review_for_recheck_grants_fresh_deadline(self) -> None:
+        """Owner recovery must grant a brand-new review window, not inherit
+        a stale/expired one from a prior review period."""
+        import config
+
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        await orders.mark_as_failed(order["_id"], provider_status="txn_failure")
+
+        before = datetime.now(timezone.utc)
+        await orders.move_failed_to_review_for_recheck(order["_id"])
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        started = refreshed.get("review_started_at")
+        deadline = refreshed.get("review_deadline_at")
+        self.assertIsNotNone(started)
+        self.assertGreaterEqual(started, before - timedelta(seconds=1))
+        self.assertAlmostEqual(
+            (deadline - started).total_seconds(),
+            config.PAYMENT_REVIEW_GRACE_MINUTES * 60,
+            delta=2,
+        )
+
+    # -----------------------------------------------------------------
+    # New tests: clear_review_polling (Fix 4)
+    # -----------------------------------------------------------------
+
+    async def test_clear_review_polling_clears_next_check_at(self) -> None:
+        """clear_review_polling must null out next_check_at so the order is
+        never re-selected by list_due_review_orders again."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        past = datetime.now(timezone.utc) - timedelta(seconds=5)
+        await orders.mark_as_review(order["_id"], reason="test", next_check_at=past)
+
+        cleared = await orders.clear_review_polling(order["_id"])
+        self.assertTrue(cleared)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertIsNone(refreshed.get("next_check_at"))
+        self.assertIsNone(refreshed.get("last_checked_at"))
+
+    async def test_clear_review_polling_excludes_order_from_due_list(self) -> None:
+        """After clear_review_polling, list_due_review_orders must never
+        select the order again, even though next_check_at was in the past."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        past = datetime.now(timezone.utc) - timedelta(seconds=5)
+        await orders.mark_as_review(order["_id"], reason="test", next_check_at=past)
+
+        await orders.clear_review_polling(order["_id"])
+
+        due = await orders.list_due_review_orders(limit=10)
+        order_ids = [o["order_id"] for o in due]
+        self.assertNotIn(order["order_id"], order_ids)
+
+    async def test_clear_review_polling_only_matches_review_status(self) -> None:
+        """clear_review_polling must not touch orders that are not currently
+        in 'review' status (e.g. already claimed as paid)."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        # order is still "pending", not "review".
+
+        cleared = await orders.clear_review_polling(order["_id"])
+        self.assertFalse(cleared)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["status"], "pending")
+
 
 if __name__ == "__main__":
     unittest.main()

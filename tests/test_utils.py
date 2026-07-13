@@ -3,6 +3,7 @@ import unittest
 from utils import (
     clean_display_text,
     html_to_plain_text,
+    mask_order_id,
     mask_secret,
     mask_upi_id,
     parse_positive_user_id,
@@ -63,6 +64,24 @@ class MaskingTests(unittest.TestCase):
 
     def test_mask_upi_id_none(self) -> None:
         self.assertEqual(mask_upi_id(None), "ɴᴏᴛ sᴇᴛ")
+
+    def test_mask_order_id_keeps_prefix_and_suffix_only(self) -> None:
+        masked = mask_order_id("PR-199-42-1737000000-a1b2")
+        self.assertEqual(masked, "PR-****-a1b2")
+        self.assertNotIn("199", masked)
+        self.assertNotIn("42", masked)
+        self.assertNotIn("1737000000", masked)
+
+    def test_mask_order_id_none_is_unknown(self) -> None:
+        self.assertEqual(mask_order_id(None), "ᴜɴᴋɴᴏᴡɴ")
+
+    def test_mask_order_id_empty_string_is_unknown(self) -> None:
+        self.assertEqual(mask_order_id(""), "ᴜɴᴋɴᴏᴡɴ")
+
+    def test_mask_order_id_without_dashes_falls_back_to_mask_secret(self) -> None:
+        masked = mask_order_id("plainvalue")
+        self.assertNotEqual(masked, "plainvalue")
+        self.assertNotIn("plainvalue", masked)
 
 
 class HtmlHelpersTests(unittest.TestCase):

@@ -163,5 +163,35 @@ class FullEvidenceTests(unittest.TestCase):
         self.assertFalse(verdict.ok)
 
 
+class LogMaskingTests(unittest.TestCase):
+    """Fix 6: evaluate_payment_evidence must never log a full order ID."""
+
+    def test_missing_order_id_log_does_not_contain_full_order_id(self) -> None:
+        order = _order(order_id="PR-199-42-1737000000-a1b2")
+        result = PaymentStatusResult(outcome="paid", raw_status_text="success")
+
+        with self.assertLogs("miko", level="WARNING") as captured:
+            evaluate_payment_evidence(order, result)
+
+        joined = "\n".join(captured.output)
+        self.assertNotIn("PR-199-42-1737000000-a1b2", joined)
+
+    def test_order_mismatch_log_does_not_contain_full_order_id(self) -> None:
+        order = _order(order_id="PR-199-42-1737000000-a1b2")
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="ORD-DIFFERENT",
+            provider_amount=Decimal("199"),
+            payment_reference="TXN-1",
+        )
+
+        with self.assertLogs("miko", level="ERROR") as captured:
+            evaluate_payment_evidence(order, result)
+
+        joined = "\n".join(captured.output)
+        self.assertNotIn("PR-199-42-1737000000-a1b2", joined)
+        self.assertNotIn("ORD-DIFFERENT", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

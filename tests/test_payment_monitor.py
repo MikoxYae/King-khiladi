@@ -430,10 +430,75 @@ class ReviewOrderRecheckTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("services.payment_monitor.orders") as mock_orders:
             mock_orders.schedule_review_recheck = AsyncMock()
+            mock_orders.clear_review_polling = AsyncMock(return_value=True)
 
             await monitor._check_one_review_order(order, api_key="key")
 
         mock_orders.schedule_review_recheck.assert_not_awaited()
+        mock_orders.clear_review_polling.assert_awaited_once_with(order["_id"])
+
+    async def test_review_order_uses_immutable_review_deadline_at_field(self) -> None:
+        """When review_deadline_at is present, it must be used directly and
+        must NOT be recomputed from updated_at -- updated_at moving forward on
+        every recheck must never extend the grace window."""
+        monitor, _, api_client = _make_monitor()
+
+        # updated_at is recent (looks "not expired" if recomputed), but the
+        # immutable review_deadline_at set at the original review transition
+        # has already passed -- the deadline field must win.
+        order = {
+            "_id": "oid_rev4",
+            "order_id": "ORD-REV-4",
+            "user_id": 1,
+            "status": "review",
+            "updated_at": datetime.now(timezone.utc),
+            "review_started_at": datetime.now(timezone.utc) - timedelta(hours=2),
+            "review_deadline_at": datetime.now(timezone.utc) - timedelta(minutes=1),
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.schedule_review_recheck = AsyncMock()
+            mock_orders.clear_review_polling = AsyncMock(return_value=True)
+
+            await monitor._check_one_review_order(order, api_key="key")
+
+        mock_orders.schedule_review_recheck.assert_not_awaited()
+        mock_orders.clear_review_polling.assert_awaited_once_with(order["_id"])
+
+    async def test_review_order_within_immutable_deadline_still_reschedules(self) -> None:
+        """A review order whose review_deadline_at is still in the future
+        must keep rescheduling, even if updated_at is old (recomputing from
+        updated_at would have incorrectly expired it)."""
+        monitor, _, api_client = _make_monitor()
+
+        order = {
+            "_id": "oid_rev5",
+            "order_id": "ORD-REV-5",
+            "user_id": 1,
+            "status": "review",
+            "updated_at": datetime.now(timezone.utc) - timedelta(hours=5),
+            "review_started_at": datetime.now(timezone.utc) - timedelta(minutes=5),
+            "review_deadline_at": datetime.now(timezone.utc) + timedelta(minutes=55),
+            "chat_id": None,
+            "message_id": None,
+        }
+        api_client.check_status = AsyncMock(
+            return_value=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.schedule_review_recheck = AsyncMock()
+            mock_orders.clear_review_polling = AsyncMock(return_value=True)
+
+            await monitor._check_one_review_order(order, api_key="key")
+
+        mock_orders.schedule_review_recheck.assert_awaited_once()
+        mock_orders.clear_review_polling.assert_not_awaited()
 
     async def test_run_once_queries_both_pending_and_review_orders(self) -> None:
         """_run_once must issue checks for both due pending and due review orders."""

@@ -101,6 +101,24 @@ def mask_upi_id(value: Optional[str]) -> str:
     return f"{masked_local}{domain}"
 
 
+def mask_order_id(value: Optional[str]) -> str:
+    """Mask an order ID for logs, e.g. ``PR-****-A1B2``.
+
+    Order IDs embed the amount, user ID, and a creation timestamp
+    (``PREFIX-AMOUNT-USERID-TIMESTAMP-RANDOM``, see ``database.orders``) --
+    the full value must never be written to logs. Keeps only the leading
+    prefix and the trailing random suffix, which is enough to correlate a
+    support report with a specific order without exposing amount, user ID,
+    or timing in log output.
+    """
+    if not value:
+        return "ᴜɴᴋɴᴏᴡɴ"
+    parts = value.split("-")
+    if len(parts) < 2:
+        return mask_secret(value)
+    return f"{parts[0]}-****-{parts[-1]}"
+
+
 def parse_positive_user_id(value: str) -> Optional[int]:
     """Parse a strictly positive integer Telegram user ID from raw text."""
     cleaned = value.strip()

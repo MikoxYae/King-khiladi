@@ -207,11 +207,16 @@ async def list_due_review_orders(limit: int = 50) -> list[dict[str, Any]]:
     These are orders that were unresolved at expiry (provider unavailable or
     txn_failure streak) and need a fresh provider check. Background rechecking
     continues within the review grace period.
+
+    ``next_check_at`` is explicitly excluded when ``None`` (rather than
+    relying on ``$lte`` alone) so that a review order whose polling was
+    stopped via ``clear_review_polling`` (grace deadline passed) is never
+    re-selected here -- ``None`` must never accidentally compare as "due".
     """
     now = datetime.now(timezone.utc)
     try:
         cursor = _orders().find(
-            {"status": "review", "next_check_at": {"$lte": now}}
+            {"status": "review", "next_check_at": {"$ne": None, "$lte": now}}
         ).limit(limit)
         return await cursor.to_list(length=limit)
     except PyMongoError as error:
@@ -329,6 +334,12 @@ async def mark_as_review(
     provider returned a failure status -- staff must verify and activate or
     refund manually. The order is scheduled for background rechecking at
     ``next_check_at`` (defaults to now so the first recheck runs immediately).
+
+    ``review_started_at``/``review_deadline_at`` are set exactly once here,
+    on the sole "pending -> review" transition, and are immutable afterwards:
+    no other function (``schedule_review_recheck`` included) may ever touch
+    them. This guarantees the review grace window never slides forward on
+    repeated rechecks -- see ``services.payment_monitor._check_one_review_order``.
     """
     now = datetime.now(timezone.utc)
     fields: dict[str, Any] = {
@@ -336,6 +347,8 @@ async def mark_as_review(
         "last_error_type": reason,
         "updated_at": now,
         "next_check_at": next_check_at if next_check_at is not None else now,
+        "review_started_at": now,
+        "review_deadline_at": now + timedelta(minutes=config.PAYMENT_REVIEW_GRACE_MINUTES),
     }
     try:
         result = await _orders().update_one(
@@ -344,6 +357,31 @@ async def mark_as_review(
         )
     except PyMongoError as error:
         raise RuntimeError("Failed to mark order for review.") from error
+    return result.modified_count > 0
+
+
+async def clear_review_polling(order_object_id: ObjectId) -> bool:
+    """Stop all polling for a review order whose immutable ``review_deadline_at``
+    has passed.
+
+    Clears ``next_check_at`` (so ``list_due_review_orders`` never re-selects
+    the order -- excludes ``None`` explicitly) and releases the rate-limit
+    check lease (``last_checked_at``) so a future owner-initiated recovery via
+    ``move_failed_to_review_for_recheck`` is never blocked by a stale lease.
+    Status and every other field are left untouched -- the order remains
+    recorded as ``review`` for manual/staff resolution.
+    """
+    try:
+        result = await _orders().update_one(
+            {"_id": order_object_id, "status": "review"},
+            {"$set": {
+                "next_check_at": None,
+                "last_checked_at": None,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to clear review polling.") from error
     return result.modified_count > 0
 
 
@@ -357,6 +395,10 @@ async def move_failed_to_review_for_recheck(
     Only eligible when ``status == "failed"`` and ``provider_status == "txn_failure"``.
     The order is immediately queued for background rechecking (``next_check_at = now``).
     The caller must verify eligibility and owner identity before calling this.
+
+    Grants a fresh ``review_started_at``/``review_deadline_at`` window (this is
+    a new review period, not a continuation of a prior expired one) so the
+    owner's recovery action is never immediately re-expired by a stale deadline.
     """
     now = datetime.now(timezone.utc)
     try:
@@ -371,6 +413,8 @@ async def move_failed_to_review_for_recheck(
                 "last_error_type": reason,
                 "next_check_at": now,
                 "updated_at": now,
+                "review_started_at": now,
+                "review_deadline_at": now + timedelta(minutes=config.PAYMENT_REVIEW_GRACE_MINUTES),
             }},
         )
     except PyMongoError as error:

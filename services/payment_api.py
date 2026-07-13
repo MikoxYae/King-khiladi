@@ -62,6 +62,7 @@ from typing import Any, Optional
 import aiohttp
 
 import config
+from utils import mask_secret
 
 log = logging.getLogger("miko")
 
@@ -236,7 +237,7 @@ def parse_status_response(payload: Any) -> PaymentStatusResult:
         log.info(
             "Payment API: status=%r → PAID (ref=%s, amount=%s).",
             status_text,
-            reference_str or "none",
+            mask_secret(reference_str) if reference_str else "none",
             provider_amount or "none",
         )
         return PaymentStatusResult(

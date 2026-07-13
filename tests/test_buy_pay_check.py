@@ -176,6 +176,203 @@ class ManualCheckUsesSharedEvidenceTests(unittest.IsolatedAsyncioTestCase):
         mock_orders.claim_as_paid.assert_awaited_once()
         mock_fulfill.assert_awaited_once()
 
+    async def test_success_answers_callback_exactly_once(self) -> None:
+        """Every outcome path, including success, must answer the callback
+        exactly once -- never an early unconditional answer plus a second
+        per-branch answer."""
+        from plugins.buy import pay_check_callback
+
+        order = _make_order(order_id="ORD-1", amount=199)
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="ORD-1",
+            provider_amount=Decimal("199"),
+            payment_reference="TXN-1",
+        )
+        client, mock_orders, mock_settings = _base_patches(order, result=result)
+        cq = _make_callback_query()
+
+        with patch("plugins.buy.orders", mock_orders), \
+             patch("plugins.buy.settings", mock_settings), \
+             patch("plugins.buy.safe_answer_callback", new_callable=AsyncMock) as mock_answer, \
+             patch("plugins.buy.fulfill_paid_order", new_callable=AsyncMock, return_value=True):
+            await pay_check_callback(client, cq)
+
+        self.assertEqual(mock_answer.await_count, 1)
+
+    async def test_fulfillment_failure_answers_callback_exactly_once(self) -> None:
+        from plugins.buy import pay_check_callback
+
+        order = _make_order(order_id="ORD-1", amount=199)
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="ORD-1",
+            provider_amount=Decimal("199"),
+            payment_reference="TXN-1",
+        )
+        client, mock_orders, mock_settings = _base_patches(order, result=result)
+        cq = _make_callback_query()
+
+        with patch("plugins.buy.orders", mock_orders), \
+             patch("plugins.buy.settings", mock_settings), \
+             patch("plugins.buy.safe_answer_callback", new_callable=AsyncMock) as mock_answer, \
+             patch("plugins.buy.fulfill_paid_order", new_callable=AsyncMock, return_value=False):
+            await pay_check_callback(client, cq)
+
+        self.assertEqual(mock_answer.await_count, 1)
+
+    async def test_success_edits_qr_message_in_place_with_verified_ui(self) -> None:
+        """Manual success must edit the existing QR message rather than
+        sending a brand-new DM, and never leave a "Check Payment" button."""
+        from plugins.buy import pay_check_callback
+
+        order = _make_order(order_id="ORD-1", amount=199)
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="ORD-1",
+            provider_amount=Decimal("199"),
+            payment_reference="TXN-1",
+        )
+        client, mock_orders, mock_settings = _base_patches(order, result=result)
+        cq = _make_callback_query()
+        cq.message.photo = None
+        cq.message.edit_text = AsyncMock()
+
+        with patch("plugins.buy.orders", mock_orders), \
+             patch("plugins.buy.settings", mock_settings), \
+             patch("plugins.buy.safe_answer_callback", new_callable=AsyncMock), \
+             patch("plugins.buy.fulfill_paid_order", new_callable=AsyncMock, return_value=True):
+            await pay_check_callback(client, cq)
+
+        cq.message.edit_text.assert_awaited_once()
+        client.send_message.assert_not_called()
+        _, kwargs = cq.message.edit_text.call_args
+        keyboard = kwargs.get("reply_markup")
+        # No "Check Payment" button in the verified keyboard.
+        if keyboard is not None:
+            for row in keyboard.inline_keyboard:
+                for button in row:
+                    self.assertNotIn("check", (button.text or "").lower())
+
+    async def test_success_edit_failure_falls_back_to_single_new_message(self) -> None:
+        """If editing the QR message genuinely fails, exactly one fallback
+        DM must be sent -- never a duplicate on top of a successful edit."""
+        from plugins.buy import pay_check_callback
+
+        order = _make_order(order_id="ORD-1", amount=199)
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="ORD-1",
+            provider_amount=Decimal("199"),
+            payment_reference="TXN-1",
+        )
+        client, mock_orders, mock_settings = _base_patches(order, result=result)
+        client.send_message = AsyncMock()
+        cq = _make_callback_query()
+        cq.message.photo = None
+        cq.message.edit_text = AsyncMock(side_effect=TimeoutError("boom"))
+
+        with patch("plugins.buy.orders", mock_orders), \
+             patch("plugins.buy.settings", mock_settings), \
+             patch("plugins.buy.safe_answer_callback", new_callable=AsyncMock), \
+             patch("plugins.buy.fulfill_paid_order", new_callable=AsyncMock, return_value=True):
+            await pay_check_callback(client, cq)
+
+        cq.message.edit_text.assert_awaited_once()
+        client.send_message.assert_awaited_once()
+
+    async def test_expired_order_edits_terminal_ui_and_answers_once(self) -> None:
+        from plugins.buy import pay_check_callback
+
+        order = _make_order(order_id="ORD-1", status="expired")
+        client, mock_orders, mock_settings = _base_patches(
+            order, result=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+        cq = _make_callback_query()
+        cq.message.photo = None
+        cq.message.edit_text = AsyncMock()
+
+        with patch("plugins.buy.orders", mock_orders), \
+             patch("plugins.buy.settings", mock_settings), \
+             patch("plugins.buy.safe_answer_callback", new_callable=AsyncMock) as mock_answer:
+            await pay_check_callback(client, cq)
+
+        cq.message.edit_text.assert_awaited_once()
+        self.assertEqual(mock_answer.await_count, 1)
+        mock_orders.try_acquire_check_lease.assert_not_awaited()
+
+    async def test_review_order_past_deadline_stops_polling_and_edits_ui(self) -> None:
+        """A review order whose immutable review_deadline_at has passed must
+        never call the provider again, must clear polling, and must edit the
+        message to a terminal state with a single alert."""
+        from plugins.buy import pay_check_callback
+
+        order = _make_order(order_id="ORD-1", status="review")
+        order["review_deadline_at"] = __import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc
+        ) - __import__("datetime").timedelta(minutes=1)
+        client, mock_orders, mock_settings = _base_patches(
+            order, result=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+        mock_orders.clear_review_polling = AsyncMock(return_value=True)
+        cq = _make_callback_query()
+        cq.message.photo = None
+        cq.message.edit_text = AsyncMock()
+
+        with patch("plugins.buy.orders", mock_orders), \
+             patch("plugins.buy.settings", mock_settings), \
+             patch("plugins.buy.safe_answer_callback", new_callable=AsyncMock) as mock_answer:
+            await pay_check_callback(client, cq)
+
+        mock_orders.clear_review_polling.assert_awaited_once_with(order["_id"])
+        client.payment_api_client.check_status.assert_not_called()
+        cq.message.edit_text.assert_awaited_once()
+        self.assertEqual(mock_answer.await_count, 1)
+
+    async def test_review_order_within_deadline_still_checks_provider(self) -> None:
+        """A review order still inside its grace window must behave as
+        before -- provider check still runs."""
+        from plugins.buy import pay_check_callback
+
+        order = _make_order(order_id="ORD-1", status="review")
+        order["review_deadline_at"] = __import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc
+        ) + __import__("datetime").timedelta(minutes=30)
+        client, mock_orders, mock_settings = _base_patches(
+            order, result=PaymentStatusResult(outcome="pending", raw_status_text="pending")
+        )
+        cq = _make_callback_query()
+
+        with patch("plugins.buy.orders", mock_orders), \
+             patch("plugins.buy.settings", mock_settings), \
+             patch("plugins.buy.safe_answer_callback", new_callable=AsyncMock):
+            await pay_check_callback(client, cq)
+
+        client.payment_api_client.check_status.assert_awaited_once()
+
+    async def test_fulfillment_failure_log_does_not_contain_full_order_id(self) -> None:
+        from plugins.buy import pay_check_callback
+
+        order = _make_order(order_id="PR-199-42-1737000000-a1b2", amount=199)
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="PR-199-42-1737000000-a1b2",
+            provider_amount=Decimal("199"),
+            payment_reference="TXN-1",
+        )
+        client, mock_orders, mock_settings = _base_patches(order, result=result)
+        cq = _make_callback_query()
+
+        with patch("plugins.buy.orders", mock_orders), \
+             patch("plugins.buy.settings", mock_settings), \
+             patch("plugins.buy.safe_answer_callback", new_callable=AsyncMock), \
+             patch("plugins.buy.fulfill_paid_order", new_callable=AsyncMock, return_value=False), \
+             self.assertLogs("miko", level="ERROR") as captured:
+            await pay_check_callback(client, cq)
+
+        joined = "\n".join(captured.output)
+        self.assertNotIn("PR-199-42-1737000000-a1b2", joined)
+
     async def test_duplicate_reference_is_rejected(self) -> None:
         from plugins.buy import pay_check_callback
 

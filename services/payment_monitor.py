@@ -52,7 +52,7 @@ from database import orders, settings
 from services.payment_api import PaymentApiClient, PaymentStatusResult
 from services.payment_verification import evaluate_payment_evidence
 from services.premium_service import fulfill_paid_order
-from utils import safe_text
+from utils import mask_order_id, safe_text
 
 log = logging.getLogger("miko")
 
@@ -152,7 +152,7 @@ class PaymentMonitor:
                 except Exception:  # noqa: BLE001 - isolate per-order failures
                     log.exception(
                         "Unexpected error checking pending order %s; remaining orders continue.",
-                        order.get("order_id"),
+                        mask_order_id(order.get("order_id")),
                     )
 
         async def _bounded_check_review(order: dict[str, Any]) -> None:
@@ -164,7 +164,7 @@ class PaymentMonitor:
                 except Exception:  # noqa: BLE001 - isolate per-order failures
                     log.exception(
                         "Unexpected error checking review order %s; remaining orders continue.",
-                        order.get("order_id"),
+                        mask_order_id(order.get("order_id")),
                     )
 
         tasks = (
@@ -204,19 +204,20 @@ class PaymentMonitor:
             except Exception:  # noqa: BLE001 - one bad order must not block the rest
                 log.exception(
                     "Unexpected error retrying fulfillment for order %s.",
-                    order.get("order_id"),
+                    mask_order_id(order.get("order_id")),
                 )
                 continue
             if fulfilled:
                 log.info(
-                    "Payment monitor: order %s fulfilled on retry.", order.get("order_id")
+                    "Payment monitor: order %s fulfilled on retry.",
+                    mask_order_id(order.get("order_id")),
                 )
                 await self._send_activated_message(order)
             else:
                 log.warning(
                     "Payment monitor: order %s still unfulfilled after retry; "
                     "will retry again next tick.",
-                    order.get("order_id"),
+                    mask_order_id(order.get("order_id")),
                 )
 
     # ------------------------------------------------------------------
@@ -240,7 +241,7 @@ class PaymentMonitor:
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - isolate per-order failures
-                log.exception("Error handling expiry for order %s.", order.get("order_id"))
+                log.exception("Error handling expiry for order %s.", mask_order_id(order.get("order_id")))
 
     async def _handle_expiry(
         self, order: dict[str, Any], *, api_key: Optional[str], merchant: Optional[str] = None
@@ -308,7 +309,7 @@ class PaymentMonitor:
 
         log.info(
             "Payment monitor: order %s → outcome=%r status=%r error=%r.",
-            order["order_id"],
+            mask_order_id(order["order_id"]),
             result.outcome,
             result.raw_status_text,
             result.error_type,
@@ -351,7 +352,7 @@ class PaymentMonitor:
         )
         log.info(
             "Payment monitor: order %s → provider failure recorded (streak+1), staying pending.",
-            order["order_id"],
+            mask_order_id(order["order_id"]),
         )
 
     # ------------------------------------------------------------------
@@ -373,7 +374,7 @@ class PaymentMonitor:
 
         log.info(
             "Payment monitor: review order %s → outcome=%r status=%r.",
-            order["order_id"],
+            mask_order_id(order["order_id"]),
             result.outcome,
             result.raw_status_text,
         )
@@ -382,20 +383,31 @@ class PaymentMonitor:
             await self._validate_and_claim(order, result)
             return
 
-        # Non-paid: keep in review and reschedule within the grace period.
-        grace_deadline = (
-            order.get("updated_at", datetime.now(timezone.utc))
-            + timedelta(minutes=config.PAYMENT_REVIEW_GRACE_MINUTES)
-        )
+        # Non-paid: keep in review and reschedule within the immutable grace
+        # window. review_deadline_at is set once, on the pending -> review
+        # transition (database.orders.mark_as_review /
+        # move_failed_to_review_for_recheck), and never slides forward on
+        # recheck -- recomputing it from updated_at on every tick (the prior
+        # behavior) would let a review order poll forever, since updated_at
+        # advances on every recheck.
         now = datetime.now(timezone.utc)
+        grace_deadline = order.get("review_deadline_at")
+        if grace_deadline is None:
+            # Legacy order created before this field existed -- derive it
+            # once from updated_at so it still terminates. This is a
+            # one-time transitional fallback, not a recurring recomputation.
+            grace_deadline = order.get("updated_at", now) + timedelta(
+                minutes=config.PAYMENT_REVIEW_GRACE_MINUTES
+            )
         if now < grace_deadline:
             next_check_at = now + timedelta(seconds=config.PAYMENT_FAILURE_RETRY_SECONDS)
             await orders.schedule_review_recheck(order["_id"], next_check_at=next_check_at)
         else:
             log.info(
-                "Payment monitor: review order %s has exceeded grace period; leaving for staff.",
-                order["order_id"],
+                "Payment monitor: review order %s grace period ended; stopping polling.",
+                mask_order_id(order["order_id"]),
             )
+            await orders.clear_review_polling(order["_id"])
 
     # ------------------------------------------------------------------
     # Payment validation + claiming
@@ -463,7 +475,7 @@ class PaymentMonitor:
         if await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
             log.error(
                 "Payment reference reuse detected for order %s; refusing to activate.",
-                order["order_id"],
+                mask_order_id(order["order_id"]),
             )
             await self._reschedule(
                 order,
@@ -494,7 +506,7 @@ class PaymentMonitor:
             log.error(
                 "Order %s was claimed as paid but membership fulfillment failed; "
                 "leaving it recoverable (status=paid, fulfilled=False) for automatic retry.",
-                claimed["order_id"],
+                mask_order_id(claimed["order_id"]),
             )
         return True
 
@@ -510,7 +522,7 @@ class PaymentMonitor:
         log.warning(
             "Order %s: provider reported a paid status but required evidence "
             "(%s) is missing; treating as insufficient, not paid.",
-            order.get("order_id"),
+            mask_order_id(order.get("order_id")),
             reason,
         )
         if order.get("status") == "review":
@@ -630,4 +642,4 @@ async def reconcile_unfulfilled_orders(client: Client) -> None:
         try:
             await fulfill_paid_order(client, order)
         except Exception:  # noqa: BLE001 - one bad order must not block recovery of the rest
-            log.exception("Failed to reconcile unfulfilled order %s.", order.get("order_id"))
+            log.exception("Failed to reconcile unfulfilled order %s.", mask_order_id(order.get("order_id")))
