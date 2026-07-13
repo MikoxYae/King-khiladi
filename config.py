@@ -101,6 +101,9 @@ PAYMENT_ORDER_TTL_MINUTES = max(get_int_env("PAYMENT_ORDER_TTL_MINUTES", 15), 1)
 PAYMENT_MAX_CONCURRENCY = max(get_int_env("PAYMENT_MAX_CONCURRENCY", 5), 1)
 ADMIN_SESSION_TTL_MINUTES = max(get_int_env("ADMIN_SESSION_TTL_MINUTES", 15), 1)
 
+# Seconds between channel-access expiry sweeps. Min 10, default 30.
+CHANNEL_ACCESS_SWEEP_SECONDS = max(get_int_env("CHANNEL_ACCESS_SWEEP_SECONDS", 30), 10)
+
 # Seconds to wait before retrying an order after a provider-confirmed txn_failure.
 # A single txn_failure does not permanently fail the order; it keeps retrying
 # at this interval until the order expires, at which point it moves to "review".

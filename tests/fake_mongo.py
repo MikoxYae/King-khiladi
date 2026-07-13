@@ -35,6 +35,8 @@ def _matches(document: dict[str, Any], query: dict[str, Any]) -> bool:
                     return False
                 if op == "$in" and value not in operand:
                     return False
+                if op == "$nin" and value in operand:
+                    return False
                 if op == "$not":
                     # $not:{$elemMatch:{$eq:val}} -- treat as "value not in list"
                     sub = operand
@@ -245,8 +247,9 @@ class FakeCollection:
             return None
         return copy.deepcopy(candidates[0])
 
-    def find(self, query: Optional[dict[str, Any]] = None) -> _Cursor:
+    def find(self, query: Optional[dict[str, Any]] = None, projection: Optional[dict[str, Any]] = None, **kwargs) -> _Cursor:
         query = query or {}
+        # Projection is accepted but not applied — fake returns full docs (fine for tests).
         return _Cursor([d for d in self._documents if _matches(d, query)])
 
     async def update_one(self, query: dict[str, Any], update: Any, upsert: bool = False):

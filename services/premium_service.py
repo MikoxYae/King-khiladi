@@ -100,4 +100,59 @@ async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> bool:
         return False
 
     await orders.mark_fulfilled(order_object_id)
+
+    # Attempt channel access delivery.  Any failure is caught here so that
+    # premium activation is never rolled back due to a delivery problem.
+    try:
+        await _try_deliver_channel_access(client, order)
+    except Exception:  # noqa: BLE001
+        log.exception(
+            "Channel access delivery failed for order %s; premium remains active.",
+            mask_order_id(order.get("order_id")),
+        )
+
     return True
+
+
+async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> None:
+    """Fetch the product's current access_channel and deliver if configured."""
+    from database import catalog as _catalog
+    from database import settings as _settings_db
+    from services.channel_service import deliver_channel_access
+
+    product_id = order.get("product_id")
+    if not product_id:
+        return
+
+    from bson import ObjectId
+    product_doc = await _catalog.get_product_by_id(ObjectId(str(product_id)))
+    if product_doc is None:
+        return
+
+    channel_data = product_doc.get("access_channel")
+    if not channel_data:
+        return
+
+    # Need the live membership for its ObjectId.
+    from database import memberships as _memberships
+    user_id = order.get("user_id")
+    if not user_id:
+        return
+    membership = await _memberships.get_membership(user_id, product_doc["_id"])
+    if membership is None:
+        return
+
+    settings_doc = await _settings_db.get_settings()
+
+    # product_name and plan_name come from the order's immutable snapshots.
+    product_name: str = order.get("product_name") or product_doc.get("name", "")
+    plan_name: str = order.get("plan_name") or ""
+
+    await deliver_channel_access(
+        client,
+        membership=membership,
+        product_name=product_name,
+        plan_name=plan_name,
+        channel_data=channel_data,
+        settings_doc=settings_doc,
+    )

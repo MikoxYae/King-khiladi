@@ -239,3 +239,65 @@ async def update_plan(plan_id: ObjectId, fields: dict[str, Any], *, updated_by: 
 
 async def soft_delete_plan(plan_id: ObjectId, *, updated_by: int) -> None:
     await update_plan(plan_id, {"enabled": False, "deleted": True}, updated_by=updated_by)
+
+
+# -------------------------------------------------------- product channel --
+
+async def get_product_access_channel(product_id: ObjectId) -> Optional[dict[str, Any]]:
+    """Return the ``access_channel`` sub-document for a product, or ``None``."""
+    try:
+        doc = await _products().find_one({"_id": product_id}, {"access_channel": 1})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to fetch product access channel.") from error
+    if doc is None:
+        return None
+    return doc.get("access_channel")
+
+
+async def set_product_access_channel(
+    product_id: ObjectId,
+    channel_data: dict[str, Any],
+    actor_id: int,
+) -> None:
+    """Set or replace the ``access_channel`` on a product.
+
+    Verifies the product exists and is not deleted before saving.
+    Uses an atomic ``$set`` so unrelated product fields are untouched.
+    """
+    product = await get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        raise RuntimeError("Product not found.")
+    now = datetime.now(timezone.utc)
+    try:
+        await _products().update_one(
+            {"_id": product_id},
+            {"$set": {
+                "access_channel": channel_data,
+                "updated_by": actor_id,
+                "updated_at": now,
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to set product access channel.") from error
+
+
+async def remove_product_access_channel(product_id: ObjectId, actor_id: int) -> None:
+    """Remove the ``access_channel`` from a product.
+
+    Verifies the product exists and is not deleted before removing.
+    Existing memberships that already snapshotted this channel are unaffected.
+    """
+    product = await get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        raise RuntimeError("Product not found.")
+    now = datetime.now(timezone.utc)
+    try:
+        await _products().update_one(
+            {"_id": product_id},
+            {
+                "$unset": {"access_channel": ""},
+                "$set": {"updated_by": actor_id, "updated_at": now},
+            },
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to remove product access channel.") from error

@@ -154,6 +154,7 @@ def build_product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(toggle_label, callback_data=f"settings:premium:toggle:{product['code']}")],
             [InlineKeyboardButton("ᴠɪᴇᴡ ᴘʟᴀɴs", callback_data=f"settings:premium:plans:{product['code']}")],
             [InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")],
+            [InlineKeyboardButton("ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:{product['code']}")],
             [InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴘʀᴏᴅᴜᴄᴛ", callback_data=f"settings:premium:remove:{product['code']}")],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")],
         ]

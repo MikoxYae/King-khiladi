@@ -22,6 +22,7 @@ from pyrogram.enums import ParseMode
 import config
 from database.db import close_database, connect_database
 from services.payment_api import PaymentApiClient
+from services.channel_sweep import ChannelAccessSweep
 from services.payment_monitor import PaymentMonitor, reconcile_unfulfilled_orders
 
 logging.basicConfig(
@@ -93,11 +94,17 @@ class MikoBot(Client):
         self.payment_monitor = PaymentMonitor(self, self.payment_api_client)
         self.payment_monitor.start()
 
+        self.channel_access_sweep = ChannelAccessSweep(self)
+        self.channel_access_sweep.start()
+
         await self._send_startup_log()
         return self
 
     async def stop(self, *args, **kwargs) -> None:
         try:
+            if getattr(self, "channel_access_sweep", None) is not None:
+                await self.channel_access_sweep.stop()
+                self.channel_access_sweep = None
             if self.payment_monitor is not None:
                 await self.payment_monitor.stop()
                 self.payment_monitor = None

@@ -40,7 +40,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 import config
 from database.admins import is_owner, is_staff
 from database.sessions import clear_session, get_session
-from plugins import settings_admins, settings_payment, settings_premium, settings_support
+from plugins import settings_admins, settings_channel, settings_payment, settings_premium, settings_support
 from plugins._menu import (
     MENU_UNAVAILABLE_ALERT_TEXT,
     edit_menu_message,
@@ -67,6 +67,7 @@ _FLOW_HANDLERS = {
     "edit_plan_name": settings_premium.handle_edit_plan_name_input,
     "edit_plan_duration": settings_premium.handle_edit_plan_duration_input,
     "edit_plan_rate": settings_premium.handle_edit_plan_rate_input,
+    "set_channel_id": settings_channel.handle_set_channel_id_input,
 }
 
 
@@ -186,6 +187,17 @@ async def _render_return_view(
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
             else:
                 text, keyboard = await settings_premium.build_plans_list(product)
+                await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
+
+        elif return_view.startswith("product_channel:"):
+            code = return_view[len("product_channel:"):]
+            from database import catalog as _cat2
+            product = await _cat2.get_product_by_code(code)
+            if product is None or product.get("deleted"):
+                text, keyboard = await settings_premium.build_products_list()
+                await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
+            else:
+                text, keyboard = await settings_channel.build_channel_screen(product)
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
 
         elif return_view.startswith("plan:"):

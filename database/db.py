@@ -124,6 +124,18 @@ class Database:
         await database["admin_sessions"].create_index("user_id", unique=True)
         await database["admin_sessions"].create_index("expires_at", expireAfterSeconds=0)
 
+        # channel_access: unique per membership+channel, sweep and user lookups
+        await database["channel_access"].create_index("access_id", unique=True)
+        await database["channel_access"].create_index(
+            [("membership_id", ASCENDING), ("channel_id", ASCENDING)], unique=True
+        )
+        await database["channel_access"].create_index(
+            [("user_id", ASCENDING), ("channel_id", ASCENDING), ("status", ASCENDING)]
+        )
+        await database["channel_access"].create_index(
+            [("status", ASCENDING), ("next_delivery_retry_at", ASCENDING)]
+        )
+
 
 db = Database(config.MONGO_URL, config.DATABASE_NAME)
 
