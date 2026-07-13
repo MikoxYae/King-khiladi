@@ -115,6 +115,10 @@ class Database:
         await database["orders"].create_index([("user_id", ASCENDING), ("status", ASCENDING)])
         await database["orders"].create_index("expires_at")
         await database["orders"].create_index("payment_reference", unique=True, sparse=True)
+        # Reporting: /id, /amount, /ord filter by status=="paid" and sort/range
+        # by paid_at -- this compound index (plus the _id tiebreaker implicit
+        # in a compound sort) keeps those queries index-covered.
+        await database["orders"].create_index([("status", ASCENDING), ("paid_at", ASCENDING)])
 
         await database["memberships"].create_index(
             [("user_id", ASCENDING), ("product_id", ASCENDING)], unique=True

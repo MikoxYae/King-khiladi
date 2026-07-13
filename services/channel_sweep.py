@@ -314,8 +314,16 @@ class ChannelAccessSweep:
                 )
 
     async def _retry_one_delivery(self, record: dict[str, Any]) -> None:
-        """Retry channel access delivery for one record."""
-        from services.channel_service import deliver_channel_access
+        """Retry channel access delivery for one record.
+
+        Calls the canonical ``deliver_product_channel_access`` helper (never
+        an internal link/message-only helper directly) so a retry re-runs the
+        *entire* delivery sequence — including the ban-check/unban step —
+        not just the invite-link/message send. Passes
+        ``order_id=record["cycle_order_id"]`` so this retry resumes the
+        record's current cycle rather than being misread as a new order.
+        """
+        from services.channel_service import deliver_product_channel_access
 
         user_id: int = record["user_id"]
         # Re-load the membership to get current expiry and status.
@@ -326,7 +334,7 @@ class ChannelAccessSweep:
             return
 
         settings_doc = await _settings_db.get_settings()
-        await deliver_channel_access(
+        await deliver_product_channel_access(
             self._client,
             membership=membership,
             product_name=record.get("product_name", ""),
@@ -336,6 +344,7 @@ class ChannelAccessSweep:
                 "channel_title": record.get("channel_title", ""),
             },
             settings_doc=settings_doc,
+            order_id=record.get("cycle_order_id"),
         )
 
 

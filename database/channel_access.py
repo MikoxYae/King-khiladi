@@ -17,10 +17,30 @@ Status transitions:
   revoked               → user removed, invite link revoked, cleanup complete
   delivery_failed       → access message could not be sent (retryable)
   permission_error      → bot lost required channel permissions (notify admin)
+
+Delivery cycles
+----------------
+A "cycle" is one paid order's worth of channel entitlement for a given
+membership + channel. ``cycle_order_id`` names the order that owns the
+*current* cycle; ``cycle_started_at``/``cycle_updated_at`` bound it in time.
+
+- A delivery call for the *same* ``order_id`` as ``cycle_order_id`` resumes
+  the current cycle (idempotent retry) — it must never be treated as a
+  no-op unless the record is already in a genuinely-delivered, non-terminal
+  state (``waiting_join_request``/``join_requested``/``approved``).
+- A delivery call for a *different* ``order_id`` (a renewal/re-purchase)
+  starts a new cycle via ``start_new_cycle``: the previous record is
+  archived, ``access_id`` is rotated (so old "Click Here To Approve"
+  buttons naturally 404 via ``get_access_by_id``), and all delivery/
+  approval/revocation state resets.
+- ``delivery_claim_expires_at`` is a short-lived lease acquired via
+  ``acquire_delivery_claim``/``release_delivery_claim`` so two concurrent
+  delivery attempts for the same record (e.g. a webhook retry racing a
+  sweep retry) cannot both create invite links or send duplicate messages.
 """
 
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from bson import ObjectId
@@ -82,8 +102,13 @@ async def create_access_record(
     membership_started_at: datetime,
     membership_expires_at: Optional[datetime],
     is_lifetime: bool,
+    order_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create a new channel access record.
+
+    ``order_id`` (when known) seeds ``cycle_order_id`` so this record's very
+    first delivery cycle is already associated with the order that paid for
+    it — see the module docstring's "Delivery cycles" section.
 
     Raises ``RuntimeError`` if a record already exists for this
     ``membership_id`` + ``channel_id`` combination (unique constraint).
@@ -125,6 +150,11 @@ async def create_access_record(
         # revocation state
         "revoked_at": None,
         "revocation_completed": False,
+        # Delivery cycle identity (see module docstring) and concurrency claim.
+        "cycle_order_id": order_id,
+        "cycle_started_at": now,
+        "cycle_updated_at": now,
+        "delivery_claim_expires_at": None,
         "created_at": now,
         "updated_at": now,
     }
@@ -348,61 +378,153 @@ async def mark_permission_error(access_id: str, *, reason: str) -> None:
     })
 
 
+# ------------------------------------------------------------- delivery claim --
+
+async def acquire_delivery_claim(access_id: str, *, ttl_seconds: int = 120) -> bool:
+    """Atomically acquire a short-lived delivery lease for ``access_id``.
+
+    Returns ``True`` iff no other lease was active (i.e. ``delivery_claim_expires_at``
+    was unset or already in the past). Concurrent callers racing this same
+    record — e.g. a sweep retry firing while a webhook-triggered delivery is
+    still in flight — will have exactly one winner; the loser must skip this
+    delivery attempt rather than duplicate invite-link/message creation.
+    A crashed holder's lease simply expires after ``ttl_seconds`` and can be
+    re-acquired; there is no separate unlock-recovery path needed.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        result = await _access().update_one(
+            {
+                "access_id": access_id,
+                "$or": [
+                    {"delivery_claim_expires_at": None},
+                    {"delivery_claim_expires_at": {"$lte": now}},
+                ],
+            },
+            {
+                "$set": {
+                    "delivery_claim_expires_at": now + timedelta(seconds=ttl_seconds),
+                    "updated_at": now,
+                }
+            },
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to acquire delivery claim.") from error
+    return result.modified_count == 1
+
+
+async def release_delivery_claim(access_id: str) -> None:
+    """Release the delivery lease for ``access_id``. Best-effort: a failure
+    here is not fatal because the lease will expire on its own via the TTL
+    comparison in ``acquire_delivery_claim``."""
+    try:
+        await _access().update_one(
+            {"access_id": access_id},
+            {"$set": {"delivery_claim_expires_at": None, "updated_at": datetime.now(timezone.utc)}},
+        )
+    except PyMongoError:
+        pass
+
+
 # ----------------------------------------------------------------- history --
 
-async def reset_access_record_for_renewal(
+async def start_new_cycle(
     access_id: str,
     *,
+    order_id: Optional[str],
     membership_expires_at: Optional[datetime],
     is_lifetime: bool,
     membership_started_at: datetime,
     plan_id: ObjectId,
     plan_name: str,
-) -> None:
-    """Reset a terminal access record (revoked/expired) for a renewed membership cycle.
+) -> Optional[dict[str, Any]]:
+    """Retire the current cycle and begin a new one for a renewed membership.
 
-    Called when a user purchases the same product again after their previous
-    premium expired and their access record was revoked.  Clears all delivery
-    state, invite link, and revocation state back to ``pending_delivery`` so a
-    fresh invite link and message will be generated.
+    Called when a delivery request's ``order_id`` differs from the record's
+    ``cycle_order_id`` — i.e. the user purchased again (whether the previous
+    cycle ended in ``revoked``/``expired``/``permission_error`` or, more
+    unusually, is still mid-flight). Rotates ``access_id`` so any previously
+    issued "Click Here To Approve" button (which encodes the *old*
+    access_id) naturally stops resolving via ``get_access_by_id`` — no
+    separate invalidation bookkeeping is needed. Clears all delivery/
+    approval/revocation state back to ``pending_delivery`` so a fresh invite
+    link and message will be generated.
 
-    Preserves: access_id, membership_id, user_id, product_id, channel_id,
-    channel_title, created_at.  Updates plan snapshot and membership time
-    fields to reflect the new subscription period.
+    The caller is responsible for best-effort revoking the *old* invite link
+    via the Bot API — do that using the record returned by the caller's own
+    prior lookup before calling this, since this function only touches the
+    database. Returns the updated record (with the new access_id), or
+    ``None`` if the record vanished before the update applied (e.g. deleted
+    out-of-band).
+
+    Preserves: membership_id, user_id, product_id, channel_id, channel_title,
+    created_at. Updates plan snapshot, membership time fields, and cycle
+    identity to reflect the new order.
     """
     now = datetime.now(timezone.utc)
-    await _update(access_id, {
-        "status": "pending_delivery",
-        # Update plan snapshot to the new order's plan.
-        "plan_id": plan_id,
-        "plan_name": plan_name,
-        # Refresh membership time snapshot.
-        "membership_started_at": membership_started_at,
-        "membership_expires_at": membership_expires_at,
-        "is_lifetime": is_lifetime,
-        # Clear invite link fields — must generate a fresh link.
-        "invite_link": None,
-        "invite_link_name": None,
-        "invite_link_created_at": None,
-        "invite_link_expires_at": None,
-        "invite_link_revoked_at": None,
-        # Reset delivery state.
-        "access_message_sent": False,
-        "access_message_chat_id": None,
-        "access_message_id": None,
-        "access_message_sent_at": None,
-        "delivery_attempts": 0,
-        "last_delivery_error": None,
-        "next_delivery_retry_at": None,
-        # Clear approval/join state.
-        "join_requested_at": None,
-        "approved_at": None,
-        # Clear revocation state.
-        "revoked_at": None,
-        "revocation_completed": False,
-        # Record when this renewal reset occurred.
-        "renewed_at": now,
-    })
+    old_record = await get_access_by_id(access_id)
+    if old_record is None:
+        return None
+
+    await archive_to_history(old_record)
+
+    new_access_id = await _unique_access_id()
+    try:
+        result = await _access().update_one(
+            {"access_id": access_id},
+            {
+                "$set": {
+                    "access_id": new_access_id,
+                    "status": "pending_delivery",
+                    # Update plan snapshot to the new order's plan.
+                    "plan_id": plan_id,
+                    "plan_name": plan_name,
+                    # Refresh membership time snapshot.
+                    "membership_started_at": membership_started_at,
+                    "membership_expires_at": membership_expires_at,
+                    "is_lifetime": is_lifetime,
+                    # Clear invite link fields — must generate a fresh link.
+                    "invite_link": None,
+                    "invite_link_name": None,
+                    "invite_link_created_at": None,
+                    "invite_link_expires_at": None,
+                    "invite_link_revoked_at": None,
+                    # Reset delivery state.
+                    "access_message_sent": False,
+                    "access_message_chat_id": None,
+                    "access_message_id": None,
+                    "access_message_sent_at": None,
+                    "delivery_attempts": 0,
+                    "last_delivery_error": None,
+                    "next_delivery_retry_at": None,
+                    # Clear approval/join state.
+                    "join_requested_at": None,
+                    "approved_at": None,
+                    # Clear revocation state.
+                    "revoked_at": None,
+                    "revocation_completed": False,
+                    # New cycle identity.
+                    "cycle_order_id": order_id,
+                    "cycle_started_at": now,
+                    "cycle_updated_at": now,
+                    "delivery_claim_expires_at": None,
+                    "renewed_at": now,
+                    "updated_at": now,
+                }
+            },
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to start new access cycle.") from error
+
+    if result.matched_count == 0:
+        return None
+    return await get_access_by_id(new_access_id)
+
+
+async def touch_cycle(access_id: str) -> None:
+    """Bump ``cycle_updated_at`` for a same-order (resume) delivery attempt,
+    without altering ``cycle_order_id`` or any other state."""
+    await _update(access_id, {"cycle_updated_at": datetime.now(timezone.utc)})
 
 
 async def archive_to_history(record: dict[str, Any]) -> None:

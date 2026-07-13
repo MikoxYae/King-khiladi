@@ -113,6 +113,12 @@ PAYMENT_FAILURE_RETRY_SECONDS = max(get_int_env("PAYMENT_FAILURE_RETRY_SECONDS",
 # after it was moved to review (provider unavailable or unresolved at expiry).
 PAYMENT_REVIEW_GRACE_MINUTES = max(get_int_env("PAYMENT_REVIEW_GRACE_MINUTES", 60), 5)
 
+# IANA timezone used to compute "day" boundaries for the staff /id, /amount,
+# and /ord reporting commands. All other timestamps in the system remain UTC
+# in storage; this only affects how a report's start/end *dates* are turned
+# into UTC instants for the query. Must be a valid zoneinfo key.
+REPORT_TIMEZONE = os.getenv("REPORT_TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata"
+
 # Maximum age (hours) of an order the owner may manually requeue via
 # /recheckorder.  Orders older than this limit are considered too stale to
 # recover: the dispute window with the provider is typically closed and

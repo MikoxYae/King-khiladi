@@ -197,51 +197,113 @@ _TERMINAL_ACCESS_STATUSES = frozenset({
 })
 
 
+class _UnbanOutcome:
+    """Result of :func:`_try_unban_user`.
+
+    - ``ok=True``                     → confirmed not banned, or successfully unbanned.
+    - ``ok=False, permission_error=True``  → bot lacks permission / bad peer; must not
+      proceed to link/message delivery (fail closed).
+    - ``ok=False, permission_error=False`` → transient/uncertain RPC failure
+      (e.g. FloodWait exhausted); retryable, must not proceed this attempt.
+    """
+
+    def __init__(self, ok: bool, *, permission_error: bool = False, detail: str = "") -> None:
+        self.ok = ok
+        self.permission_error = permission_error
+        self.detail = detail
+
+
 async def _try_unban_user(
     client: Client,
     *,
     channel_id: int,
     user_id: int,
-) -> None:
-    """Best-effort unban of a user from a channel before generating a new invite link.
+) -> _UnbanOutcome:
+    """Check ban status and unban the user from a channel if, and only if,
+    they are confirmed banned — before any new invite link is generated.
 
-    Handles the repeat-purchase case where the user was previously
-    ban+unbanned during expiry cleanup.  If the user was never banned, is
-    not a member, or is already unbanned, the call is effectively a no-op.
-    Only genuine permission / configuration failures are logged as errors;
-    all other outcomes are silently absorbed so this never blocks delivery.
+    This handles the repeat-purchase case where the user was previously
+    ban+unbanned during expiry cleanup, but it must never blindly call
+    ``unban_chat_member`` without first confirming the user is actually
+    banned via ``get_chat_member`` — a blind unban call can silently no-op
+    for reasons other than "not banned" (e.g. a bad peer or a transient RPC
+    hiccup) and delivery must not proceed on unverified ground.
+
+    Returns an ``_UnbanOutcome``:
+    - Not a member / never banned / confirmed not banned → ``ok=True``.
+    - Confirmed ``BANNED`` and the unban call succeeds → ``ok=True``.
+    - ``ChatAdminRequired``/``PeerIdInvalid`` at any step → ``ok=False,
+      permission_error=True`` (bot lacks permission or channel misconfigured;
+      block delivery and let the caller notify admins/log channel).
+    - ``FloodWait`` (after one bounded retry) or any other RPC/transport
+      error → ``ok=False, permission_error=False`` (retryable; caller should
+      persist a ``delivery_failed`` state with ``next_delivery_retry_at``
+      rather than silently continuing on an unknown ban state).
     """
     import asyncio as _asyncio
+
+    async def _get_status() -> Optional[ChatMemberStatus]:
+        member = await client.get_chat_member(channel_id, user_id)
+        return member.status
+
     try:
-        await client.unban_chat_member(channel_id, user_id)
-        log.info(
-            "channel_service: pre-delivery unban issued for user %s in channel %s.",
-            _mask_uid(user_id),
-            channel_id,
-        )
+        status = await _get_status()
+    except UserNotParticipant:
+        return _UnbanOutcome(ok=True)  # never joined — nothing to unban
     except (ChatAdminRequired, PeerIdInvalid) as exc:
         log.error(
-            "channel_service: cannot unban user %s from channel %s (%s); "
-            "bot may lack permissions — continuing with delivery.",
+            "channel_service: cannot check ban status for user %s in channel %s (%s); "
+            "bot may lack permissions.",
             _mask_uid(user_id),
             channel_id,
             type(exc).__name__,
         )
+        return _UnbanOutcome(ok=False, permission_error=True, detail=type(exc).__name__)
     except FloodWait as fw:
-        log.warning(
-            "channel_service: FloodWait %ss unbanning user %s from channel %s; "
-            "retrying once.",
-            fw.value,
+        wait = min(fw.value, _MAX_FLOOD_WAIT)
+        await _asyncio.sleep(wait)
+        try:
+            status = await _get_status()
+        except UserNotParticipant:
+            return _UnbanOutcome(ok=True)
+        except (ChatAdminRequired, PeerIdInvalid) as exc:
+            return _UnbanOutcome(ok=False, permission_error=True, detail=type(exc).__name__)
+        except (RPCError, ValueError, TypeError, OSError) as exc:
+            return _UnbanOutcome(ok=False, detail=type(exc).__name__)
+    except (RPCError, ValueError, TypeError, OSError) as exc:
+        # Uncertain outcome — do not assume "not banned"; treat as retryable.
+        return _UnbanOutcome(ok=False, detail=type(exc).__name__)
+
+    if status != ChatMemberStatus.BANNED:
+        return _UnbanOutcome(ok=True)  # confirmed not banned — nothing to do
+
+    try:
+        await client.unban_chat_member(channel_id, user_id)
+        log.info(
+            "channel_service: unbanned user %s in channel %s before re-delivery.",
             _mask_uid(user_id),
             channel_id,
         )
-        await _asyncio.sleep(min(fw.value, 10))
+        return _UnbanOutcome(ok=True)
+    except (ChatAdminRequired, PeerIdInvalid) as exc:
+        log.error(
+            "channel_service: cannot unban user %s from channel %s (%s); "
+            "bot may lack permissions.",
+            _mask_uid(user_id),
+            channel_id,
+            type(exc).__name__,
+        )
+        return _UnbanOutcome(ok=False, permission_error=True, detail=type(exc).__name__)
+    except FloodWait as fw:
+        wait = min(fw.value, _MAX_FLOOD_WAIT)
+        await _asyncio.sleep(wait)
         try:
             await client.unban_chat_member(channel_id, user_id)
-        except (RPCError, ValueError, TypeError, OSError):
-            pass  # best-effort; do not block delivery
-    except (RPCError, ValueError, TypeError, OSError):
-        pass  # user was not banned or channel inaccessible — harmless
+            return _UnbanOutcome(ok=True)
+        except (RPCError, ValueError, TypeError, OSError) as exc:
+            return _UnbanOutcome(ok=False, detail=type(exc).__name__)
+    except (RPCError, ValueError, TypeError, OSError) as exc:
+        return _UnbanOutcome(ok=False, detail=type(exc).__name__)
 
 
 async def deliver_product_channel_access(
@@ -254,93 +316,56 @@ async def deliver_product_channel_access(
     settings_doc: dict[str, Any],
     order_id: Optional[str] = None,
 ) -> None:
-    """Central helper for all premium channel access delivery.
+    """Central helper for all premium channel access delivery. This is the
+    only entry point payment fulfillment paths and the retry sweep should
+    call — do not call the internal link/message helper directly.
 
-    Handles the full lifecycle for both first-time and repeat purchases:
-
-    1.  Resolve the channel from channel_data.
-    2.  Attempt to unban the user (harmless if not banned — handles the
-        repeat-purchase case where the user was removed at expiry).
-    3.  Get or create the channel access record.  If an existing record is in
-        a terminal state (revoked/expired) from a previous membership cycle,
-        reset it so a fresh invite link and message can be generated.
-    4.  Generate a fresh invite link (persisted before delivery).
-    5.  Send the delivery message.
-    6.  Persist the new delivery state.
+    Ordering, and why it matters
+    -----------------------------
+    1.  Get-or-create the access record and decide whether ``order_id``
+        continues the current cycle (resume/idempotent retry) or starts a
+        new one (renewal/re-purchase) — see ``database/channel_access.py``'s
+        "Delivery cycles" docs. A record already genuinely delivered in the
+        *current* cycle (status in waiting_join_request/join_requested/
+        approved) is a true no-op only when ``order_id`` matches
+        ``cycle_order_id``; a terminal status (revoked/expired/
+        permission_error) always needs re-delivery on resume, never a no-op.
+    2.  Acquire a short delivery claim (lease) on the record. This makes the
+        whole delivery attempt exclusive: a concurrent retry for the same
+        record (webhook vs. sweep) must not run the ban-check/unban and
+        link/message steps twice.
+    3.  Only once the claim is held: check the user's actual ban status via
+        ``get_chat_member`` and unban only if confirmed banned. A permission
+        failure here must block link generation entirely (fail closed) —
+        never fall through to creating a link for a channel we can't
+        actually manage. A transient/uncertain RPC outcome is persisted as
+        ``delivery_failed`` with ``next_delivery_retry_at`` so the sweep
+        retries the whole thing (including this unban step) later.
+    4.  Only if the unban step succeeded (or was unnecessary): proceed to
+        the existing invite-link + message delivery logic.
+    5.  Release the claim in a ``finally`` so a raised exception never
+        leaves a record stuck un-retryable until the lease naturally expires.
 
     Idempotency
     -----------
-    - A record that was already delivered in the current cycle
-      (access_message_sent=True, non-terminal status) is never redelivered.
-    - Terminal states (revoked/expired) always trigger a reset so the new
-      cycle gets a fresh link and message.
+    - A record already delivered in the *current* cycle is never redelivered.
+    - A different ``order_id`` always starts a fresh cycle (new access_id,
+      fresh invite link and message) regardless of the old record's status.
 
     Error handling
     --------------
     Premium membership is NEVER rolled back due to channel delivery failure.
     Callers must catch any exception from this function independently.
-
-    Use this helper in all payment fulfillment paths.  Do not call
-    ``deliver_channel_access`` directly from outside this module.
-    """
-    channel_id: int = channel_data["channel_id"]
-    user_id: int = membership["user_id"]
-    membership_id = membership["_id"]
-
-    # Step 1: unban the user before doing anything with the channel.
-    # This is critical for repeat purchases where the user was ban+unbanned
-    # during expiry cleanup.  Pyrogram's unban_chat_member is safe to call
-    # even when the user is not currently banned.
-    await _try_unban_user(client, channel_id=channel_id, user_id=user_id)
-
-    # Step 2: delegate to deliver_channel_access which handles the full
-    # idempotent record + link + message lifecycle (now with stale-record
-    # reset logic built in).
-    await deliver_channel_access(
-        client,
-        membership=membership,
-        product_name=product_name,
-        plan_name=plan_name,
-        channel_data=channel_data,
-        settings_doc=settings_doc,
-    )
-
-
-async def deliver_channel_access(
-    client: Client,
-    *,
-    membership: dict[str, Any],
-    product_name: str,
-    plan_name: str,
-    channel_data: dict[str, Any],
-    settings_doc: dict[str, Any],
-) -> None:
-    """Create a channel access record, generate an invite link, and send the
-    delivery message to the user.
-
-    Idempotent: each step is persisted before advancing.  If the process is
-    interrupted and retried, it resumes from the incomplete step.
-
-    REPEAT-PURCHASE FIX: when an existing access record is in a terminal state
-    (revoked, expired, permission_error) — meaning the previous membership
-    cycle has ended — the record is reset to pending_delivery so a fresh invite
-    link and message are generated for the renewed cycle.  This prevents the
-    bug where a user who repurchases after expiry receives no new invite link
-    because the old revoked record blocks delivery.
-
-    Premium remains active even if this function raises: the caller catches all
-    exceptions and logs them without rolling back the membership.
-
-    For new fulfillment paths, prefer calling ``deliver_product_channel_access``
-    which additionally handles the pre-delivery unban.
     """
     channel_id: int = channel_data["channel_id"]
     membership_id = membership["_id"]
     user_id: int = membership["user_id"]
     expires_at: Optional[datetime] = membership.get("expires_at")
     is_lifetime: bool = bool(membership.get("is_lifetime"))
+    plan_id = membership.get("plan_id") or membership["_id"]
+    membership_started_at = membership.get("started_at", membership.get("created_at", datetime.now(timezone.utc)))
 
-    # Step 1: get or create the access record (idempotent) ----------------
+    # Step 1: get-or-create the record and resolve cycle identity ---------
     record = await ca.get_access_by_membership_and_channel(membership_id, channel_id)
     if record is None:
         try:
@@ -349,13 +374,14 @@ async def deliver_channel_access(
                 user_id=user_id,
                 product_id=membership["product_id"],
                 product_name=product_name,
-                plan_id=membership.get("plan_id") or membership["_id"],  # fallback
+                plan_id=plan_id,
                 plan_name=plan_name,
                 channel_id=channel_id,
                 channel_title=channel_data.get("channel_title", ""),
-                membership_started_at=membership.get("created_at", datetime.now(timezone.utc)),
+                membership_started_at=membership_started_at,
                 membership_expires_at=expires_at,
                 is_lifetime=is_lifetime,
+                order_id=order_id,
             )
         except RuntimeError:
             # A parallel fulfill call beat us — reload the existing record.
@@ -369,47 +395,132 @@ async def deliver_channel_access(
                 return
 
     access_id: str = record["access_id"]
+    same_order = order_id is not None and record.get("cycle_order_id") == order_id
 
-    # Step 1b: handle stale records from a previous membership cycle ------
-    # CRITICAL FIX: if the record was previously delivered (access_message_sent=True)
-    # but is now in a terminal state (revoked/expired/permission_error), the
-    # previous cycle has ended and the user has re-purchased.  Reset the record
-    # so a fresh invite link and delivery message are generated.
-    if record.get("access_message_sent"):
-        record_status = record.get("status", "")
-        if record_status in _TERMINAL_ACCESS_STATUSES:
-            log.info(
-                "channel_service: access %s is in terminal state '%s' for user %s; "
-                "resetting for new membership cycle.",
-                _mask_access_id(access_id),
-                record_status,
+    if order_id is not None and not same_order:
+        # Different order than the record's current cycle — always start a
+        # new cycle, regardless of the old record's status. Best-effort
+        # revoke the old invite link first (uses the still-valid old
+        # access_id/channel_id from `record`), then reset the DB state.
+        old_invite_link = record.get("invite_link")
+        if old_invite_link:
+            try:
+                await client.revoke_chat_invite_link(channel_id, old_invite_link)
+            except (RPCError, ValueError, TypeError, OSError) as exc:
+                log.warning(
+                    "channel_service: could not revoke previous invite link for access %s (%s).",
+                    _mask_access_id(access_id),
+                    type(exc).__name__,
+                )
+        new_record = await ca.start_new_cycle(
+            access_id,
+            order_id=order_id,
+            membership_expires_at=expires_at,
+            is_lifetime=is_lifetime,
+            membership_started_at=membership_started_at,
+            plan_id=plan_id,
+            plan_name=plan_name,
+        )
+        if new_record is None:
+            log.error(
+                "channel_service: access record disappeared while starting new cycle for user %s channel %s.",
                 _mask_uid(user_id),
+                channel_id,
             )
-            await ca.reset_access_record_for_renewal(
-                access_id,
-                membership_expires_at=expires_at,
-                is_lifetime=is_lifetime,
-                membership_started_at=membership.get("started_at", membership.get("created_at", datetime.now(timezone.utc))),
-                plan_id=membership.get("plan_id") or membership["_id"],
-                plan_name=plan_name,
-            )
-            # Reload the reset record so the rest of the function sees the fresh state.
-            record = await ca.get_access_by_membership_and_channel(membership_id, channel_id)
-            if record is None:
+            return
+        record = new_record
+        access_id = record["access_id"]
+    elif record.get("access_message_sent"):
+        status = record.get("status", "")
+        if status not in _TERMINAL_ACCESS_STATUSES:
+            # Genuinely already delivered in the current cycle — true no-op.
+            return
+        # Terminal status on a same-order resume: the previous delivery
+        # attempt ended badly (e.g. revoked by an expiry sweep race, or a
+        # permission error) and must be retried, not treated as done.
+
+    # Step 2: acquire an exclusive delivery claim before touching Telegram -
+    got_claim = await ca.acquire_delivery_claim(access_id)
+    if not got_claim:
+        log.info(
+            "channel_service: delivery already in progress for access %s; skipping duplicate attempt.",
+            _mask_access_id(access_id),
+        )
+        return
+
+    try:
+        if order_id is not None and same_order:
+            await ca.touch_cycle(access_id)
+
+        # Step 3: verify ban status and unban only if actually banned ------
+        unban_outcome = await _try_unban_user(client, channel_id=channel_id, user_id=user_id)
+        if not unban_outcome.ok:
+            if unban_outcome.permission_error:
+                await ca.mark_permission_error(
+                    access_id,
+                    reason=f"Unban check failed: {unban_outcome.detail}",
+                )
                 log.error(
-                    "channel_service: access record disappeared after reset for user %s channel %s.",
+                    "channel_service: permission error unbanning user %s in channel %s (%s); "
+                    "blocking delivery.",
                     _mask_uid(user_id),
                     channel_id,
+                    unban_outcome.detail,
                 )
-                return
-            access_id = record["access_id"]
-        else:
-            # Still in an active delivery state — genuinely already delivered.
-            # This covers waiting_join_request, join_requested, approved, delivery_failed.
-            # No action needed; delivery is either in progress or complete.
+            else:
+                await ca.mark_delivery_failed(
+                    access_id,
+                    error_text=f"unban_check:{unban_outcome.detail}",
+                    next_retry_at=datetime.now(timezone.utc) + timedelta(seconds=_DELIVERY_RETRY_SECONDS),
+                )
+                log.warning(
+                    "channel_service: transient failure checking/clearing ban for user %s in "
+                    "channel %s (%s); will retry.",
+                    _mask_uid(user_id),
+                    channel_id,
+                    unban_outcome.detail,
+                )
             return
 
-    # Step 2: create invite link if not yet created -----------------------
+        # Step 4: proceed to invite-link + message delivery ----------------
+        await _deliver_link_and_message(
+            client,
+            record=record,
+            channel_id=channel_id,
+            user_id=user_id,
+            product_name=product_name,
+            plan_name=plan_name,
+            settings_doc=settings_doc,
+            expires_at=expires_at,
+            is_lifetime=is_lifetime,
+        )
+    finally:
+        await ca.release_delivery_claim(access_id)
+
+
+async def _deliver_link_and_message(
+    client: Client,
+    *,
+    record: dict[str, Any],
+    channel_id: int,
+    user_id: int,
+    product_name: str,
+    plan_name: str,
+    settings_doc: dict[str, Any],
+    expires_at: Optional[datetime],
+    is_lifetime: bool,
+) -> None:
+    """Generate the invite link (if missing) and send the delivery message.
+
+    Extracted from the old ``deliver_channel_access`` so both the main
+    delivery path and any future direct callers within this module share one
+    idempotent implementation. Not part of the public API — always go
+    through ``deliver_product_channel_access``, which holds the delivery
+    claim and performs the ban check before calling this.
+    """
+    access_id: str = record["access_id"]
+
+    # Step: create invite link if not yet created --------------------------
     if not record.get("invite_link"):
         invite_link = await _create_invite_link(
             client,
@@ -421,11 +532,11 @@ async def deliver_channel_access(
         if invite_link is None:
             return  # logged in _create_invite_link
         # invite_link already saved inside _create_invite_link
-        record = await ca.get_access_by_membership_and_channel(membership_id, channel_id)
+        record = await ca.get_access_by_id(access_id)
         if record is None:
             return
 
-    # Step 3: send delivery message ---------------------------------------
+    # Step: send delivery message -------------------------------------------
     link_url: Optional[str] = record.get("invite_link")
     if not link_url:
         log.error(

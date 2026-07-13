@@ -137,7 +137,10 @@ At the time of this scan:
 - `memory.md`: not present
 - `brain.md`: newly added by this scan
 
-Do not claim runtime success from compile success alone.
+Do not claim runtime success from compile success alone. (13 July 2026 update:
+a real `tests/` suite now exists — see the OPERATIONAL note in §16 — but it
+still uses an in-memory mock database and a stubbed Pyrogram client, not a
+live Telegram/MongoDB integration.)
 
 ---
 
@@ -192,7 +195,7 @@ Do not open a new HTTP session inside each payment check.
 - `orders.py` — order snapshots, payment state machine, polling/review fields, atomic claiming; also contains `list_orders_in_range`, `count_orders_in_range`, `total_amount_in_range`, `amount_breakdown_in_range`, `list_order_ids_in_range` for admin reporting.
 - `memberships.py` — active/lifetime checks, atomic activate-or-extend, user stats.
 - `sessions.py` — MongoDB-backed Settings FSM with TTL.
-- `channel_access.py` — access entitlement snapshots, delivery/join/approval/revocation state; `reset_access_record_for_renewal` resets terminal records for repeat-purchase cycles.
+- `channel_access.py` — access entitlement snapshots, delivery/join/approval/revocation state; `cycle_order_id`/`cycle_started_at`/`cycle_updated_at` identify which paid order owns the current delivery cycle; `start_new_cycle()` retires the old cycle (archives + rotates `access_id`) when a different order pays for the same membership+channel; `acquire_delivery_claim()`/`release_delivery_claim()` provide a short-lived lease so concurrent delivery attempts (webhook vs. sweep retry) cannot double-deliver.
 
 ### `services/`
 
@@ -201,8 +204,8 @@ Do not open a new HTTP session inside each payment check.
 - `payment_verification.py` — single pure evidence-verification source of truth.
 - `payment_monitor.py` — pending/review polling, expiry, retry, fulfillment, crash recovery.
 - `premium_service.py` — order snapshot to membership fulfillment, then channel delivery attempt via `deliver_product_channel_access`.
-- `channel_service.py` — channel validation, invite link, access message, approval callback logic; `deliver_product_channel_access` (canonical API for fulfillment paths) handles pre-delivery unban + stale-record reset; `deliver_channel_access` handles idempotent per-step delivery.
-- `channel_sweep.py` — expiry sweep, channel removal, invite revocation, delivery retries.
+- `channel_service.py` — channel validation, invite link, access message, approval callback logic. `deliver_product_channel_access()` is now the **only** entry point (payment fulfillment paths and the retry sweep both call it): it resolves same-order-resume vs. new-cycle via `cycle_order_id`, holds a delivery claim for the duration of the attempt, verifies ban status via `get_chat_member()` before ever calling `unban_chat_member` (fails closed on `ChatAdminRequired`/`PeerIdInvalid`, retries on `FloodWait`/other RPC uncertainty), then delegates to the internal `_deliver_link_and_message()` helper for the idempotent invite-link + message step. There is no longer a public `deliver_channel_access()` — do not add new direct callers of the internal helper.
+- `channel_sweep.py` — expiry sweep, channel removal, invite revocation, delivery retries. `_retry_one_delivery()` calls `deliver_product_channel_access(..., order_id=record["cycle_order_id"])` — never call the internal link/message helper directly from here.
 
 ### `plugins/`
 
@@ -432,20 +435,22 @@ Channel input currently accepts a numeric `-100...` ID or a positive bare number
 ### Intended flow
 
 1. Premium fulfillment loads the product's current `access_channel`.
-2. `deliver_channel_access()` finds/creates a per-membership + per-channel access record.
-3. Create an invite link with `creates_join_request=True`.
-4. Timed link expiry equals the current membership expiry; lifetime link has no expiry.
-5. Send one access message with:
+2. `deliver_product_channel_access()` finds/creates a per-membership + per-channel access record and resolves the delivery cycle: same `order_id` as `cycle_order_id` → resume; different `order_id` → `start_new_cycle()` (archive old record, rotate `access_id`, reset all state).
+3. A short-lived delivery claim (`acquire_delivery_claim`/`release_delivery_claim`) is held for the rest of this attempt so a concurrent retry for the same record cannot run steps 4–7 twice.
+4. Ban status is checked via `get_chat_member()`; `unban_chat_member` is only called when the user is confirmed `BANNED`. A permission failure here blocks delivery (`permission_error`, fail closed); other RPC uncertainty is retried later (`delivery_failed` + `next_delivery_retry_at`) rather than assumed safe.
+5. Create an invite link with `creates_join_request=True`.
+6. Timed link expiry equals the current membership expiry; lifetime link has no expiry.
+7. Send one access message with:
    - Join Channel URL button
    - Click Here To Approve callback
    - optional Support URL
-6. Join-request event looks up the record using the invite-link URL.
-7. Wrong user is declined.
-8. Correct request changes status to `join_requested`.
-9. User presses approval button.
-10. Server loads record by `access_id`, verifies caller and live membership, verifies bot permissions, then approves.
-11. Access message is edited to the granted state.
-12. Expiry sweep removes the user only when no other entitlement for the same channel remains.
+8. Join-request event looks up the record using the invite-link URL.
+9. Wrong user is declined.
+10. Correct request changes status to `join_requested`.
+11. User presses approval button.
+12. Server loads record by `access_id`, verifies caller and live membership, verifies bot permissions, then approves. A rotated `access_id` from a new cycle naturally invalidates any previously issued approval button (old `access_id` no longer resolves).
+13. Access message is edited to the granted state.
+14. Expiry sweep removes the user only when no other entitlement for the same channel remains, then retries delivery (if needed) through the same canonical `deliver_product_channel_access()` — not a direct link/message call — passing `order_id=record["cycle_order_id"]`.
 
 ### Access statuses
 
@@ -624,35 +629,29 @@ Then:
 
 These are findings from the current source scan. Do not silently fix them as part of an unrelated command. Fix them deliberately with tests.
 
-### CRITICAL — renewed/re-purchased channel access can remain revoked or stale
+### RESOLVED — renewed/re-purchased channel access can remain revoked or stale
+
+> Fixed 13 July 2026. See `memory.md` for the exact change list and tests.
 
 Files:
 
-- `database/memberships.py`
 - `database/channel_access.py`
 - `services/channel_service.py`
 - `services/channel_sweep.py`
 
-Cause:
-
-- Membership document is reused for the same user + product.
-- `channel_access` has a unique `(membership_id, channel_id)` index.
-- `deliver_channel_access()` loads the old access record.
-- It returns immediately when `access_message_sent` is already true, regardless of `revoked`, `expired`, old invite link, or a renewed membership expiry.
-
-Impact:
-
-- A user who buys again after expiry may get premium reactivated but receive no fresh channel link/message.
-- A revoked access record may never become usable again.
-- Existing access message/link expiry snapshot may remain stale after extension.
-
-Required future fix direction:
-
-- Define a new access generation or a safe reset/reactivation transition.
-- Refresh membership expiry snapshots and invite link.
-- Preserve idempotency for the same order.
-- Avoid duplicate delivery messages during concurrent fulfillment.
-- Add renewal-before-expiry and repurchase-after-revocation tests.
+Fix summary: delivery is now cycle-aware. Each access record tracks
+`cycle_order_id` (the order that owns its current delivery cycle). A
+`deliver_product_channel_access()` call with the *same* `order_id` resumes
+the cycle — including re-delivering after a terminal status
+(`revoked`/`expired`/`permission_error`), which is exactly the case this bug
+described. A call with a *different* `order_id` starts a new cycle via
+`start_new_cycle()`: the old record is archived, `access_id` is rotated
+(invalidating old approval buttons), and all delivery/invite/approval/
+revocation state resets. A short-lived delivery claim
+(`acquire_delivery_claim`/`release_delivery_claim`) prevents a concurrent
+retry (e.g. the sweep) from double-delivering while this is in flight.
+`channel_sweep._retry_one_delivery()` now calls the same canonical helper
+(previously it bypassed it and called the link/message step directly).
 
 ### CRITICAL — expiry processing can starve after 500 old memberships
 
@@ -758,9 +757,15 @@ Current README omits or under-documents:
 
 Update README after functional changes, but do not use README as the sole architecture source today.
 
-### OPERATIONAL — no automated tests in this ZIP
+### OPERATIONAL — automated tests
 
-The code contains many test-oriented comments, but no tests were included. Any change to payment, renewal, approval, or expiry must add tests before claiming completion.
+A `tests/` suite (pytest + `mongomock_motor` for an in-memory Motor-compatible
+database, no real MongoDB/Telegram) now covers the reporting-correctness and
+channel-access-cycle fixes made 13 July 2026 — see `memory.md`. Run with
+`pip install -r requirements.txt -r requirements-dev.txt && pytest -q` inside
+this directory. Any further change to payment, renewal, approval, or expiry
+must add/extend tests here before claiming completion — do not regress to
+compile-only verification.
 
 Minimum future test groups:
 

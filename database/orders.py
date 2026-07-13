@@ -617,9 +617,28 @@ async def try_acquire_check_lease(order_object_id: ObjectId) -> bool:
 # ---------------------------------------------------------------------------
 
 def _order_date_range_query(start_dt: datetime, end_dt: datetime) -> dict[str, Any]:
-    """Build a MongoDB $match filter for orders whose created_at falls within
-    the given UTC datetime range (inclusive of both boundary seconds)."""
-    return {"created_at": {"$gte": start_dt, "$lte": end_dt}}
+    """Build a MongoDB $match filter for *paid* orders whose ``paid_at`` falls
+    within the given UTC half-open range ``[start_dt, end_dt)``.
+
+    Reports must reflect revenue that actually landed on a given local day,
+    not merely orders that were *created* that day (a QR can be created one
+    day and paid the next) -- so this filters and ranges on ``paid_at``, and
+    restricts to ``status == "paid"`` so pending/expired/failed/review/
+    mismatched orders never inflate order counts or totals. ``end_dt`` is the
+    start of the day *after* the report's last day (exclusive), so callers
+    must pass a half-open boundary rather than an inclusive 23:59:59 cutoff --
+    that avoids both a doubled last second and any DST-related ambiguity.
+    """
+    return {
+        "status": "paid",
+        "paid_at": {"$gte": start_dt, "$lt": end_dt},
+    }
+
+
+# Deterministic newest-first order: paid_at DESC, then _id DESC as a
+# tiebreaker for orders with an identical paid_at (multiple orders claimed
+# within the same second) so pagination never skips or repeats a row.
+_REPORT_SORT = [("paid_at", -1), ("_id", -1)]
 
 
 async def list_orders_in_range(
@@ -629,13 +648,14 @@ async def list_orders_in_range(
     skip: int = 0,
     limit: int = 8,
 ) -> list[dict[str, Any]]:
-    """Return orders created within [start_dt, end_dt] (UTC, inclusive),
-    ordered newest-first.  Used for the paginated /id report."""
+    """Return paid orders whose paid_at falls within [start_dt, end_dt),
+    ordered newest-first (paid_at, then _id as a tiebreaker). Used for the
+    paginated /id report."""
     try:
         cursor = (
             _orders()
             .find(_order_date_range_query(start_dt, end_dt))
-            .sort("created_at", -1)
+            .sort(_REPORT_SORT)
             .skip(skip)
             .limit(limit)
         )
@@ -645,7 +665,7 @@ async def list_orders_in_range(
 
 
 async def count_orders_in_range(start_dt: datetime, end_dt: datetime) -> int:
-    """Count all orders created within the given UTC range."""
+    """Count all paid orders whose paid_at falls within the given UTC range."""
     try:
         return await _orders().count_documents(_order_date_range_query(start_dt, end_dt))
     except PyMongoError as error:
@@ -653,19 +673,18 @@ async def count_orders_in_range(start_dt: datetime, end_dt: datetime) -> int:
 
 
 async def total_amount_in_range(start_dt: datetime, end_dt: datetime) -> int:
-    """Sum the ``amount`` field for fulfilled orders in the range.
+    """Sum the ``amount`` field for paid orders in the range.
 
     Uses integer arithmetic only — amounts are stored as plain integers (₹).
-    Returns 0 when there are no fulfilled orders.
+    Returns 0 when there are no paid orders. Deliberately filters on
+    ``status == "paid"`` (not ``fulfilled``) so this always agrees with
+    ``count_orders_in_range``/``list_orders_in_range`` for the same range --
+    a payment that was verified but whose channel/membership fulfillment step
+    is still pending or retrying must still count as revenue.
     """
     try:
         pipeline = [
-            {
-                "$match": {
-                    **_order_date_range_query(start_dt, end_dt),
-                    "fulfilled": True,
-                }
-            },
+            {"$match": _order_date_range_query(start_dt, end_dt)},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
         ]
         result = await _orders().aggregate(pipeline).to_list(length=1)
@@ -677,24 +696,22 @@ async def total_amount_in_range(start_dt: datetime, end_dt: datetime) -> int:
 async def amount_breakdown_in_range(
     start_dt: datetime, end_dt: datetime
 ) -> list[dict[str, Any]]:
-    """Product/plan/duration/price breakdown for fulfilled orders in the range.
+    """Product/plan/duration/price breakdown for paid orders in the range.
 
     Groups by stable stored values (product_id, plan_id, duration_days, amount)
-    so old and new pricing versions are never merged — exactly as the task
-    specification requires.
+    so old and new pricing versions -- or two products/plans that happen to
+    share a display name -- are never merged. ``product_id``/``plan_id`` are
+    included in the returned rows so the presentation layer can group by ID
+    rather than by display name.
 
     Returns a list of dicts, each with keys:
-        product_name, plan_name, duration_days, amount, count, subtotal
+        product_id, product_name, plan_id, plan_name, duration_days, amount,
+        count, subtotal
     Sorted by product_name ASC, plan_name ASC, amount ASC.
     """
     try:
         pipeline = [
-            {
-                "$match": {
-                    **_order_date_range_query(start_dt, end_dt),
-                    "fulfilled": True,
-                }
-            },
+            {"$match": _order_date_range_query(start_dt, end_dt)},
             {
                 "$group": {
                     "_id": {
@@ -723,7 +740,9 @@ async def amount_breakdown_in_range(
 
     return [
         {
+            "product_id": r["_id"]["product_id"],
             "product_name": r["_id"]["product_name"],
+            "plan_id": r["_id"]["plan_id"],
             "plan_name": r["_id"]["plan_name"],
             "duration_days": r["_id"]["duration_days"],
             "amount": r["_id"]["amount"],
@@ -734,18 +753,33 @@ async def amount_breakdown_in_range(
     ]
 
 
+# Batch size used when streaming a large /ord export via a server-side
+# cursor, instead of materializing an unbounded list in memory.
+_ORDER_ID_EXPORT_BATCH_SIZE = 2000
+
+
 async def list_order_ids_in_range(
     start_dt: datetime, end_dt: datetime
 ) -> list[str]:
-    """Return all order_id strings in [start_dt, end_dt], newest-first.
-    Used for /ord export."""
+    """Return all paid order_id strings in [start_dt, end_dt), newest-first.
+
+    Used for /ord export. Streams results via a server-side cursor in
+    batches rather than capping ``to_list(length=...)`` at a fixed ceiling --
+    a range with more orders than any fixed cap must never be silently
+    truncated.
+    """
+    order_ids: list[str] = []
     try:
         cursor = (
             _orders()
             .find(_order_date_range_query(start_dt, end_dt), {"order_id": 1})
-            .sort("created_at", -1)
+            .sort(_REPORT_SORT)
+            .batch_size(_ORDER_ID_EXPORT_BATCH_SIZE)
         )
-        docs = await cursor.to_list(length=100_000)
+        async for doc in cursor:
+            order_id = doc.get("order_id")
+            if order_id:
+                order_ids.append(order_id)
+        return order_ids
     except PyMongoError as error:
         raise RuntimeError("Failed to list order IDs.") from error
-    return [d["order_id"] for d in docs if d.get("order_id")]
