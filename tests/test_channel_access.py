@@ -1600,5 +1600,168 @@ class TestDeliveryAudit(unittest.IsolatedAsyncioTestCase):
         mock_send.assert_awaited_once()
 
 
+# ===========================================================================
+# Part 03: join request and approval audit  (Tests 64–67)
+# ===========================================================================
+
+class TestJoinApprovalAudit(unittest.IsolatedAsyncioTestCase):
+    """Part 03: callback-answered-once, button removal, already-member, isolation."""
+
+    async def asyncSetUp(self) -> None:
+        self._fixture = _DbFixture()
+        self._fixture.install()
+        self.db = self._fixture
+        self._settings_patcher = patch(
+            "services.channel_service._settings_db.get_settings",
+            new=AsyncMock(return_value={}),
+        )
+        self._settings_patcher.start()
+
+    async def asyncTearDown(self) -> None:
+        self._settings_patcher.stop()
+        self._fixture.restore()
+
+    def _make_cq(self, *, user_id: int = 111) -> MagicMock:
+        cq = MagicMock()
+        cq.from_user.id = user_id
+        cq.answer = AsyncMock()
+        msg = MagicMock()
+        msg.chat.id = user_id; msg.id = 42
+        msg.edit_text = AsyncMock()
+        cq.message = msg
+        return cq
+
+    async def test_64_callback_answered_exactly_once_on_approval(self) -> None:
+        """Test 64: happy-path approval answers the callback exactly once."""
+        from database import channel_access as ca
+        from services.channel_service import handle_approve_callback
+        product_id = ObjectId()
+        record = _make_access_record(
+            user_id=111, status="join_requested",
+            product_id=product_id, channel_id=-1001112223334,
+        )
+        await self.db["channel_access"].insert_one(record)
+        client = _make_fake_client()
+        client.get_chat_member = AsyncMock(return_value=_make_admin_member())
+        client.approve_chat_join_request = AsyncMock()
+        cq = self._make_cq(user_id=111)
+        active_mem = _make_membership(user_id=111, product_id=product_id, expires_at=_in(86400))
+        with patch(
+            "database.memberships.get_membership",
+            new=AsyncMock(return_value=active_mem),
+        ):
+            await handle_approve_callback(client, cq, record["access_id"])
+        self.assertEqual(
+            cq.answer.await_count, 1,
+            "callback_query.answer must be called exactly once per approval flow",
+        )
+
+    async def test_65_approve_button_removed_from_edited_message(self) -> None:
+        """Test 65: edited message after approval contains no callback-data button."""
+        from services.channel_service import handle_approve_callback
+        product_id = ObjectId()
+        record = _make_access_record(
+            user_id=111, status="join_requested",
+            product_id=product_id, channel_id=-1001112223334,
+        )
+        await self.db["channel_access"].insert_one(record)
+        client = _make_fake_client()
+        client.get_chat_member = AsyncMock(return_value=_make_admin_member())
+        client.approve_chat_join_request = AsyncMock()
+        cq = self._make_cq(user_id=111)
+        active_mem = _make_membership(user_id=111, product_id=product_id, expires_at=_in(86400))
+        with patch(
+            "database.memberships.get_membership",
+            new=AsyncMock(return_value=active_mem),
+        ):
+            await handle_approve_callback(client, cq, record["access_id"])
+        cq.message.edit_text.assert_awaited()
+        _, kwargs = cq.message.edit_text.call_args
+        markup = kwargs.get("reply_markup")
+        if markup is not None:
+            all_buttons = [btn for row in markup.inline_keyboard for btn in row]
+            callback_btns = [b for b in all_buttons if getattr(b, "callback_data", None)]
+            self.assertEqual(
+                len(callback_btns), 0,
+                "Approve callback button must not appear in the post-approval edited message",
+            )
+
+    async def test_66_already_member_treated_as_approved(self) -> None:
+        """Test 66: UserAlreadyParticipant during approve is treated as success."""
+        from pyrogram.errors import UserAlreadyParticipant
+        from database import channel_access as ca
+        from services.channel_service import handle_approve_callback
+        product_id = ObjectId()
+        record = _make_access_record(
+            user_id=111, status="join_requested",
+            product_id=product_id, channel_id=-1001112223334,
+        )
+        await self.db["channel_access"].insert_one(record)
+        client = _make_fake_client()
+        client.get_chat_member = AsyncMock(return_value=_make_admin_member())
+        client.approve_chat_join_request = AsyncMock(
+            side_effect=UserAlreadyParticipant
+        )
+        cq = self._make_cq(user_id=111)
+        active_mem = _make_membership(user_id=111, product_id=product_id, expires_at=_in(86400))
+        with patch(
+            "database.memberships.get_membership",
+            new=AsyncMock(return_value=active_mem),
+        ):
+            await handle_approve_callback(client, cq, record["access_id"])
+        updated = await ca.get_access_by_id(record["access_id"])
+        self.assertEqual(
+            updated["status"], "approved",
+            "UserAlreadyParticipant must still result in status=approved",
+        )
+        cq.message.edit_text.assert_awaited()
+
+    async def test_67_product_a_channel_a_product_b_channel_b_isolation(self) -> None:
+        """Test 67: Product A uses Channel A; Product B uses Channel B — no cross use."""
+        from database import channel_access as ca
+        from services.channel_service import handle_approve_callback
+
+        product_a = ObjectId(); channel_a = -1001111111111
+        product_b = ObjectId(); channel_b = -1002222222222
+
+        record_a = _make_access_record(
+            access_id="aa11bb22",
+            user_id=111, product_id=product_a, channel_id=channel_a,
+            status="join_requested",
+        )
+        record_b = _make_access_record(
+            access_id="cc33dd44",
+            user_id=111, product_id=product_b, channel_id=channel_b,
+            status="join_requested",
+        )
+        await self.db["channel_access"].insert_one(record_a)
+        await self.db["channel_access"].insert_one(record_b)
+
+        client = _make_fake_client()
+        client.get_chat_member = AsyncMock(return_value=_make_admin_member())
+        approve_mock = AsyncMock()
+        client.approve_chat_join_request = approve_mock
+
+        mem_a = _make_membership(user_id=111, product_id=product_a, expires_at=_in(86400))
+        mem_b = _make_membership(user_id=111, product_id=product_b, expires_at=_in(86400))
+
+        # Approve Product A → must use Channel A
+        with patch("database.memberships.get_membership", new=AsyncMock(return_value=mem_a)):
+            await handle_approve_callback(client, self._make_cq(user_id=111), "aa11bb22")
+        approve_mock.assert_awaited_once_with(channel_a, 111)
+        self.assertEqual(
+            (await ca.get_access_by_id("aa11bb22"))["status"], "approved"
+        )
+
+        # Approve Product B → must use Channel B, not Channel A
+        approve_mock.reset_mock()
+        with patch("database.memberships.get_membership", new=AsyncMock(return_value=mem_b)):
+            await handle_approve_callback(client, self._make_cq(user_id=111), "cc33dd44")
+        approve_mock.assert_awaited_once_with(channel_b, 111)
+        self.assertEqual(
+            (await ca.get_access_by_id("cc33dd44"))["status"], "approved"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
