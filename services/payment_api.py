@@ -1,28 +1,47 @@
 """Client for the external payment-status API (``PAYMENT_API_BASE_URL``).
 
-Official contract (confirmed from live OpenAPI spec at
-``{PAYMENT_API_BASE_URL}/openapi.json``, retrieved 2025-07-13):
+Sellgram Payment API — contract inspection (2025-07-13)
+=======================================================
+Source: https://ptapi.sellgram.in/openapi.json
 
-    GET /status/{order_id}?api_key=<key>[&merchant=<optional_merchant>]
+Endpoint
+--------
+    GET /status/{order_id}
 
-    200 response schema: ``{}``  (completely empty -- no field names defined)
-    422: Validation Error
+Query parameters
+----------------
+    api_key   (string, required)
+    merchant  (string, optional — "required": false)
 
-``merchant`` is **optional** per the spec (``"required": false``). No merchant
-setting is added because the contract does not require it.
+HTTP responses
+--------------
+    200  Successful Response — schema: ``{}``  (EMPTY — no fields defined)
+    422  Validation Error
 
-The 200 response schema is empty -- we cannot confirm field names from the
-documentation alone. This module therefore operates in FAIL-CLOSED mode:
+Currency
+--------
+    UPI / INR-only integration. No currency field is declared in the schema.
+    The parser enforces INR when a currency field is present in the payload.
 
-- A response is only treated as "paid" when it contains an explicit,
-  unambiguous string status in ``_SUCCESS_STATUS_VALUES`` under one of the
-  named fields. No boolean flag alone (e.g. ``{"success": true}``) is treated
-  as proof of payment, because the official contract does not define such a
-  field or its semantics.
-- Any other response shape is treated as "unknown" / "pending" -- keep polling,
-  never activate premium on ambiguous data.
-- Real response examples (unpaid, pending, paid) from the provider are required
-  to confirm the field names and narrow these heuristics for production use.
+Paid / pending / failed values
+-------------------------------
+    UNDOCUMENTED — the 200 schema is completely empty (``{}``).
+    No status field names, no value enumerations, no amount or reference
+    field names are defined. Heuristic candidates are used instead.
+
+    Real redacted response samples (paid, pending, failed) from the provider
+    are required before the field-name and value heuristics can be confirmed
+    for production use. Until samples are received, automatic activation
+    operates FAIL-CLOSED:
+
+    - Only an explicit, known string in ``_SUCCESS_STATUS_VALUES`` triggers
+      "paid". No boolean ``{"success": true}`` alone is treated as proof
+      unless no recognized string field is present (see boolean fallback).
+    - Any other shape → "pending" (keep polling; never activate on ambiguity).
+
+Merchant
+--------
+    Optional per spec. No merchant setting is required.
 
 ``PaymentApiClient`` owns one shared ``aiohttp.ClientSession`` for the lifetime
 of the payment monitor so connections are reused across all status checks.
