@@ -1279,5 +1279,163 @@ class TestSweepInterval(unittest.TestCase):
         self.assertLessEqual(config.CHANNEL_ACCESS_SWEEP_SECONDS, 3600)
 
 
+# ===========================================================================
+# Part 01: product-specific channel rules  (Tests 12–14)
+# ===========================================================================
+
+class TestProductChannelInheritance(unittest.IsolatedAsyncioTestCase):
+    """Part 01 Rule 4: all plans under a product inherit that product's channel."""
+
+    async def asyncSetUp(self) -> None:
+        self._fixture = _DbFixture()
+        self._fixture.install()
+        self.db = self._fixture
+
+    async def asyncTearDown(self) -> None:
+        self._fixture.restore()
+
+    async def test_12_all_plans_inherit_product_channel(self) -> None:
+        """Test 12: every plan of a product returns the product-level access channel.
+
+        Plans must not carry their own access_channel field.  The channel is
+        looked up via the plan's product_id; both plans must return the same
+        channel that was set on the shared parent product.
+        """
+        from database import catalog
+
+        channel_data = _make_channel_data(channel_id=-1009988776655, title="Shared Chan")
+        product = _make_product(code="aabbcc", name="Pro", access_channel=channel_data)
+        await self.db["products"].insert_one(product)
+
+        plan_docs = [
+            {
+                "_id": ObjectId(), "code": "111111", "product_id": product["_id"],
+                "name": "1 Month", "deleted": False,
+            },
+            {
+                "_id": ObjectId(), "code": "222222", "product_id": product["_id"],
+                "name": "3 Months", "deleted": False,
+            },
+        ]
+        for plan in plan_docs:
+            await self.db["plans"].insert_one(plan)
+            # Plans must carry no access_channel of their own.
+            self.assertNotIn("access_channel", plan)
+
+        # Looking up the channel via each plan's product_id yields identical data.
+        for plan in plan_docs:
+            ch = await catalog.get_product_access_channel(plan["product_id"])
+            self.assertIsNotNone(ch, "channel must not be None for any plan")
+            self.assertEqual(
+                ch["channel_id"],
+                channel_data["channel_id"],
+                "all plans must inherit the product-level channel id",
+            )
+
+
+class TestChannelSettingsFlow(unittest.IsolatedAsyncioTestCase):
+    """Part 01: one-message Settings flow and cancel cleanup for channel input."""
+
+    @patch("plugins.settings_channel.edit_session_menu", new_callable=AsyncMock)
+    @patch("plugins.settings_channel.clear_session", new_callable=AsyncMock)
+    @patch("plugins.settings_channel.is_staff", new_callable=AsyncMock)
+    @patch("plugins.settings_channel.validate_channel", new_callable=AsyncMock)
+    @patch("plugins.settings_channel.delete_user_input", new_callable=AsyncMock)
+    @patch("plugins.settings_channel.catalog")
+    async def test_13_valid_channel_input_calls_edit_session_menu(
+        self,
+        mock_catalog,
+        mock_delete,
+        mock_validate,
+        mock_staff,
+        mock_clear,
+        mock_edit,
+    ) -> None:
+        """Test 13: successful channel input edits the persistent Settings message.
+
+        No new send_message must be issued; the bot edits the existing card via
+        edit_session_menu (one-message Settings flow requirement).
+        """
+        from plugins.settings_channel import handle_set_channel_id_input
+
+        product = _make_product(
+            code="aabbcc", name="Pro",
+            access_channel=_make_channel_data(),
+        )
+        mock_catalog.get_product_by_code = AsyncMock(return_value=product)
+        mock_catalog.set_product_access_channel = AsyncMock()
+        mock_validate.return_value = _make_channel_data()
+        mock_staff.return_value = True
+
+        client = _make_fake_client()
+        client.send_message = AsyncMock()
+
+        message = MagicMock()
+        message.text = "-1001112223334"
+        message.from_user.id = 1
+
+        session: dict = {
+            "flow": "set_channel_id",
+            "step": "awaiting_id",
+            "data": {"product_code": "aabbcc"},
+            "menu_chat_id": 1000,
+            "menu_message_id": 9000,
+            "return_view": "product_channel:aabbcc",
+            "user_id": 1,
+        }
+
+        await handle_set_channel_id_input(client, message, session)
+
+        mock_edit.assert_awaited()
+        client.send_message.assert_not_called()
+
+    @patch("plugins.settings_input.get_session_menu_message", new_callable=AsyncMock)
+    @patch("plugins.settings_input._render_return_view", new_callable=AsyncMock)
+    @patch("plugins.settings_input.clear_session", new_callable=AsyncMock)
+    @patch("plugins.settings_input.get_session", new_callable=AsyncMock)
+    @patch("plugins.settings_input.delete_user_input", new_callable=AsyncMock)
+    async def test_14_cancel_command_clears_set_channel_session(
+        self,
+        mock_del,
+        mock_get,
+        mock_clear,
+        mock_render,
+        mock_get_msg,
+    ) -> None:
+        """Test 14: /cancel during set_channel_id flow clears the session.
+
+        The session must be cleared and the Settings message edited to the
+        product_channel return view.  No reply_text must be sent.
+        """
+        from plugins.settings_input import settings_cancel_command
+
+        session: dict = {
+            "flow": "set_channel_id",
+            "step": "awaiting_id",
+            "data": {"product_code": "aabbcc"},
+            "menu_chat_id": 1000,
+            "menu_message_id": 9000,
+            "return_view": "product_channel:aabbcc",
+            "user_id": 1,
+        }
+        mock_get.return_value = session
+        menu_msg = MagicMock()
+        mock_get_msg.return_value = menu_msg
+
+        client = _make_fake_client()
+        message = MagicMock()
+        message.text = "/cancel"
+        message.from_user.id = 1
+        message.reply_text = AsyncMock()
+
+        await settings_cancel_command(client, message)
+
+        mock_clear.assert_awaited_once()
+        mock_render.assert_awaited_once_with(
+            client, menu_msg, "product_channel:aabbcc", user_id=1
+        )
+        message.reply_text.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
