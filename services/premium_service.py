@@ -115,10 +115,15 @@ async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> bool:
 
 
 async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> None:
-    """Fetch the product's current access_channel and deliver if configured."""
+    """Fetch the product's current access_channel and deliver if configured.
+
+    Uses ``deliver_product_channel_access`` (the central helper) which handles
+    the pre-delivery unban, stale access-record reset for repeat purchases,
+    fresh invite-link generation, and message delivery in one place.
+    """
     from database import catalog as _catalog
     from database import settings as _settings_db
-    from services.channel_service import deliver_channel_access
+    from services.channel_service import deliver_product_channel_access
 
     product_id = order.get("product_id")
     if not product_id:
@@ -148,11 +153,14 @@ async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> Non
     product_name: str = order.get("product_name") or product_doc.get("name", "")
     plan_name: str = order.get("plan_name") or ""
 
-    await deliver_channel_access(
+    # Use the central helper: handles unban-before-link and stale record reset
+    # for repeat purchases, in addition to the standard delivery flow.
+    await deliver_product_channel_access(
         client,
         membership=membership,
         product_name=product_name,
         plan_name=plan_name,
         channel_data=channel_data,
         settings_doc=settings_doc,
+        order_id=order.get("order_id"),
     )

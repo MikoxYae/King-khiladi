@@ -189,10 +189,10 @@ Do not open a new HTTP session inside each payment check.
 - `admins.py` — dynamic admin repository and staff checks.
 - `settings.py` — singleton runtime settings: support, payment values, enabled flag.
 - `catalog.py` — products, plans, soft deletion, product-specific access channel.
-- `orders.py` — order snapshots, payment state machine, polling/review fields, atomic claiming.
+- `orders.py` — order snapshots, payment state machine, polling/review fields, atomic claiming; also contains `list_orders_in_range`, `count_orders_in_range`, `total_amount_in_range`, `amount_breakdown_in_range`, `list_order_ids_in_range` for admin reporting.
 - `memberships.py` — active/lifetime checks, atomic activate-or-extend, user stats.
 - `sessions.py` — MongoDB-backed Settings FSM with TTL.
-- `channel_access.py` — access entitlement snapshots, delivery/join/approval/revocation state.
+- `channel_access.py` — access entitlement snapshots, delivery/join/approval/revocation state; `reset_access_record_for_renewal` resets terminal records for repeat-purchase cycles.
 
 ### `services/`
 
@@ -200,8 +200,8 @@ Do not open a new HTTP session inside each payment check.
 - `payment_api.py` — shared provider client and fail-closed response parser.
 - `payment_verification.py` — single pure evidence-verification source of truth.
 - `payment_monitor.py` — pending/review polling, expiry, retry, fulfillment, crash recovery.
-- `premium_service.py` — order snapshot to membership fulfillment, then channel delivery attempt.
-- `channel_service.py` — channel validation, invite link, access message, approval callback logic.
+- `premium_service.py` — order snapshot to membership fulfillment, then channel delivery attempt via `deliver_product_channel_access`.
+- `channel_service.py` — channel validation, invite link, access message, approval callback logic; `deliver_product_channel_access` (canonical API for fulfillment paths) handles pre-delivery unban + stale-record reset; `deliver_channel_access` handles idempotent per-step delivery.
 - `channel_sweep.py` — expiry sweep, channel removal, invite revocation, delivery retries.
 
 ### `plugins/`
@@ -212,6 +212,7 @@ Do not open a new HTTP session inside each payment check.
 - `help.py` — `/help` and help menu.
 - `buy.py` — product/plan/QR/manual payment check and owner `/recheckorder`.
 - `channel_access.py` — Telegram join-request event + approval callback handler.
+- `order_reports.py` — staff-only `/id`, `/amount`, `/ord` report commands with inline keyboard callbacks (`rpt:*` namespace).
 - `settings.py` — `/settings` and settings home.
 - `settings_users.py` — user statistics.
 - `settings_admins.py` — add/list/remove admins.
@@ -234,6 +235,9 @@ All configured prefixes work unless a handler intentionally differs.
 | `/settings` | Owner/admin | Opens Settings panel; clears stale input session |
 | `/cancel` | Owner/admin during active Settings flow | Clears the FSM and returns to the saved parent view |
 | `/recheckorder <order_id>` | Owner only | Moves an eligible recent `failed + txn_failure` order to `review`; never marks it paid |
+| `/id [DD-MM-YYYY [DD-MM-YYYY]]` | Owner/admin | Paginated detailed order report for a date or date range (today if omitted). Buttons: PREV/PAGE/NEXT, EXPORT ALL, AMOUNT, REFRESH, CLOSE |
+| `/amount [DD-MM-YYYY [DD-MM-YYYY]]` | Owner/admin | Product/plan/duration/price breakdown of fulfilled orders for a date or range |
+| `/ord [DD-MM-YYYY [DD-MM-YYYY]]` | Owner/admin | List all order IDs for a date or range; auto-exports to .txt file when too large |
 
 There is currently **no `/myplan` or membership-list command** in this ZIP.
 
@@ -856,6 +860,13 @@ The bot currently supports:
 - per-product access channels;
 - join-request approval through a user button;
 - expiry channel removal and invite cleanup;
-- owner recheck of eligible legacy failed orders.
+- owner recheck of eligible legacy failed orders;
+- **staff admin order-reporting commands `/id`, `/amount`, `/ord` (added 13 Jul 2026)**;
+- **repeat-purchase channel access fix: pre-delivery unban + stale-record reset (added 13 Jul 2026)**.
 
-No new command has been added during this scan. The next command should be added as a focused plugin/repository extension without rewriting the working purchase, payment, Settings, or access flows.
+### Key invariants added in the 13 Jul 2026 session
+
+- `deliver_product_channel_access` is the **canonical entry point** for all payment-fulfillment channel delivery. It ensures the user is unbanned and any stale revoked/expired access record is reset before a new invite link is created.
+- `deliver_channel_access` continues to be used by delivery retries in `channel_sweep.py` (no unban needed there — sweep has already removed the user cleanly).
+- All report callbacks use the `rpt:` namespace; compact `DDMMYYYY` date tokens fit in Telegram's 64-byte callback-data limit.
+- Order amount breakdowns always use the immutable `amount` stored on each order; current product prices are never used for historical reporting.

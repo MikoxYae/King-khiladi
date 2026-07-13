@@ -610,3 +610,142 @@ async def try_acquire_check_lease(order_object_id: ObjectId) -> bool:
     except PyMongoError as error:
         raise RuntimeError("Failed to acquire check lease.") from error
     return result.modified_count > 0
+
+
+# ---------------------------------------------------------------------------
+# Admin order reporting queries (PART 1 — /id, /amount, /ord)
+# ---------------------------------------------------------------------------
+
+def _order_date_range_query(start_dt: datetime, end_dt: datetime) -> dict[str, Any]:
+    """Build a MongoDB $match filter for orders whose created_at falls within
+    the given UTC datetime range (inclusive of both boundary seconds)."""
+    return {"created_at": {"$gte": start_dt, "$lte": end_dt}}
+
+
+async def list_orders_in_range(
+    start_dt: datetime,
+    end_dt: datetime,
+    *,
+    skip: int = 0,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Return orders created within [start_dt, end_dt] (UTC, inclusive),
+    ordered newest-first.  Used for the paginated /id report."""
+    try:
+        cursor = (
+            _orders()
+            .find(_order_date_range_query(start_dt, end_dt))
+            .sort("created_at", -1)
+            .skip(skip)
+            .limit(limit)
+        )
+        return await cursor.to_list(length=limit)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list orders for report.") from error
+
+
+async def count_orders_in_range(start_dt: datetime, end_dt: datetime) -> int:
+    """Count all orders created within the given UTC range."""
+    try:
+        return await _orders().count_documents(_order_date_range_query(start_dt, end_dt))
+    except PyMongoError as error:
+        raise RuntimeError("Failed to count orders for report.") from error
+
+
+async def total_amount_in_range(start_dt: datetime, end_dt: datetime) -> int:
+    """Sum the ``amount`` field for fulfilled orders in the range.
+
+    Uses integer arithmetic only — amounts are stored as plain integers (₹).
+    Returns 0 when there are no fulfilled orders.
+    """
+    try:
+        pipeline = [
+            {
+                "$match": {
+                    **_order_date_range_query(start_dt, end_dt),
+                    "fulfilled": True,
+                }
+            },
+            {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
+        ]
+        result = await _orders().aggregate(pipeline).to_list(length=1)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to sum order amounts.") from error
+    return int(result[0]["total"]) if result else 0
+
+
+async def amount_breakdown_in_range(
+    start_dt: datetime, end_dt: datetime
+) -> list[dict[str, Any]]:
+    """Product/plan/duration/price breakdown for fulfilled orders in the range.
+
+    Groups by stable stored values (product_id, plan_id, duration_days, amount)
+    so old and new pricing versions are never merged — exactly as the task
+    specification requires.
+
+    Returns a list of dicts, each with keys:
+        product_name, plan_name, duration_days, amount, count, subtotal
+    Sorted by product_name ASC, plan_name ASC, amount ASC.
+    """
+    try:
+        pipeline = [
+            {
+                "$match": {
+                    **_order_date_range_query(start_dt, end_dt),
+                    "fulfilled": True,
+                }
+            },
+            {
+                "$group": {
+                    "_id": {
+                        "product_id": "$product_id",
+                        "product_name": "$product_name",
+                        "plan_id": "$plan_id",
+                        "plan_name": "$plan_name",
+                        "duration_days": "$duration_days",
+                        "amount": "$amount",
+                    },
+                    "count": {"$sum": 1},
+                    "subtotal": {"$sum": "$amount"},
+                }
+            },
+            {
+                "$sort": {
+                    "_id.product_name": 1,
+                    "_id.plan_name": 1,
+                    "_id.amount": 1,
+                }
+            },
+        ]
+        rows = await _orders().aggregate(pipeline).to_list(length=5000)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to aggregate amount breakdown.") from error
+
+    return [
+        {
+            "product_name": r["_id"]["product_name"],
+            "plan_name": r["_id"]["plan_name"],
+            "duration_days": r["_id"]["duration_days"],
+            "amount": r["_id"]["amount"],
+            "count": r["count"],
+            "subtotal": r["subtotal"],
+        }
+        for r in rows
+    ]
+
+
+async def list_order_ids_in_range(
+    start_dt: datetime, end_dt: datetime
+) -> list[str]:
+    """Return all order_id strings in [start_dt, end_dt], newest-first.
+    Used for /ord export."""
+    try:
+        cursor = (
+            _orders()
+            .find(_order_date_range_query(start_dt, end_dt), {"order_id": 1})
+            .sort("created_at", -1)
+        )
+        docs = await cursor.to_list(length=100_000)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list order IDs.") from error
+    return [d["order_id"] for d in docs if d.get("order_id")]

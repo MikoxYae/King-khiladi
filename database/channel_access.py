@@ -350,6 +350,61 @@ async def mark_permission_error(access_id: str, *, reason: str) -> None:
 
 # ----------------------------------------------------------------- history --
 
+async def reset_access_record_for_renewal(
+    access_id: str,
+    *,
+    membership_expires_at: Optional[datetime],
+    is_lifetime: bool,
+    membership_started_at: datetime,
+    plan_id: ObjectId,
+    plan_name: str,
+) -> None:
+    """Reset a terminal access record (revoked/expired) for a renewed membership cycle.
+
+    Called when a user purchases the same product again after their previous
+    premium expired and their access record was revoked.  Clears all delivery
+    state, invite link, and revocation state back to ``pending_delivery`` so a
+    fresh invite link and message will be generated.
+
+    Preserves: access_id, membership_id, user_id, product_id, channel_id,
+    channel_title, created_at.  Updates plan snapshot and membership time
+    fields to reflect the new subscription period.
+    """
+    now = datetime.now(timezone.utc)
+    await _update(access_id, {
+        "status": "pending_delivery",
+        # Update plan snapshot to the new order's plan.
+        "plan_id": plan_id,
+        "plan_name": plan_name,
+        # Refresh membership time snapshot.
+        "membership_started_at": membership_started_at,
+        "membership_expires_at": membership_expires_at,
+        "is_lifetime": is_lifetime,
+        # Clear invite link fields — must generate a fresh link.
+        "invite_link": None,
+        "invite_link_name": None,
+        "invite_link_created_at": None,
+        "invite_link_expires_at": None,
+        "invite_link_revoked_at": None,
+        # Reset delivery state.
+        "access_message_sent": False,
+        "access_message_chat_id": None,
+        "access_message_id": None,
+        "access_message_sent_at": None,
+        "delivery_attempts": 0,
+        "last_delivery_error": None,
+        "next_delivery_retry_at": None,
+        # Clear approval/join state.
+        "join_requested_at": None,
+        "approved_at": None,
+        # Clear revocation state.
+        "revoked_at": None,
+        "revocation_completed": False,
+        # Record when this renewal reset occurred.
+        "renewed_at": now,
+    })
+
+
 async def archive_to_history(record: dict[str, Any]) -> None:
     """Copy a minimal audit record to ``channel_access_history`` after revocation.
 
