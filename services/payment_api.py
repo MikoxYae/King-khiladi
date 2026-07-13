@@ -66,6 +66,10 @@ _REFERENCE_FIELD_CANDIDATES = (
 )
 _AMOUNT_FIELD_CANDIDATES = ("amount", "txn_amount", "TXNAMOUNT")
 _ORDER_ID_FIELD_CANDIDATES = ("order_id", "orderId", "ORDERID")
+_CURRENCY_FIELD_CANDIDATES = ("currency", "txn_currency", "TXNCURRENCY")
+
+# Only INR is a valid currency for this integration.
+_EXPECTED_CURRENCY = "INR"
 
 _SUCCESS_STATUS_VALUES = {"success", "txn_success", "paid", "completed", "captured"}
 _PENDING_STATUS_VALUES = {"pending", "txn_pending", "processing", "initiated", "open"}
@@ -165,6 +169,18 @@ def parse_status_response(payload: Any) -> PaymentStatusResult:
     provider_amount = _parse_amount(amount_raw)
     reference_str = str(reference).strip() if reference is not None else None
     provider_order_id_str = str(provider_order_id).strip() if provider_order_id is not None else None
+
+    # Currency cross-check: if the provider returns a currency field it must be INR.
+    currency_raw = _first_present(search, _CURRENCY_FIELD_CANDIDATES)
+    if currency_raw is not None:
+        currency_str = str(currency_raw).strip().upper()
+        if currency_str != _EXPECTED_CURRENCY:
+            log.error(
+                "Payment API: currency mismatch — expected %r, got %r. Failing closed.",
+                _EXPECTED_CURRENCY,
+                currency_str,
+            )
+            return PaymentStatusResult(outcome="pending", error_type="currency_mismatch")
 
     if status_text in _SUCCESS_STATUS_VALUES:
         log.info(

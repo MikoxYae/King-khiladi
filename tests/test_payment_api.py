@@ -158,6 +158,44 @@ class ParseStatusResponseTests(unittest.TestCase):
         self.assertIsNotNone(result.provider_amount)
         self.assertEqual(result.provider_amount.normalize(), Decimal("199"))
 
+    # -----------------------------------------------------------------
+    # Currency mismatch tests
+    # -----------------------------------------------------------------
+
+    def test_inr_currency_field_is_accepted(self) -> None:
+        """A currency field containing INR must not block a paid result."""
+        result = parse_status_response({"status": "success", "currency": "INR"})
+        self.assertEqual(result.outcome, "paid")
+
+    def test_currency_field_case_insensitive_inr_is_accepted(self) -> None:
+        result = parse_status_response({"status": "success", "currency": "inr"})
+        self.assertEqual(result.outcome, "paid")
+
+    def test_non_inr_currency_fails_closed(self) -> None:
+        """A currency field that is not INR must fail closed regardless of status."""
+        result = parse_status_response({"status": "success", "currency": "USD"})
+        self.assertEqual(result.outcome, "pending")
+        self.assertEqual(result.error_type, "currency_mismatch")
+
+    def test_non_inr_currency_fails_closed_even_if_status_paid(self) -> None:
+        result = parse_status_response({"status": "paid", "currency": "EUR"})
+        self.assertEqual(result.outcome, "pending")
+        self.assertEqual(result.error_type, "currency_mismatch")
+
+    def test_absent_currency_field_does_not_fail_closed(self) -> None:
+        """When no currency field is present the check is skipped (fail open on absence)."""
+        result = parse_status_response({"status": "success"})
+        self.assertEqual(result.outcome, "paid")
+
+    def test_txn_currency_field_candidate_recognized(self) -> None:
+        result = parse_status_response({"status": "success", "txn_currency": "USD"})
+        self.assertEqual(result.outcome, "pending")
+        self.assertEqual(result.error_type, "currency_mismatch")
+
+    def test_TXNCURRENCY_allcaps_field_candidate_recognized(self) -> None:
+        result = parse_status_response({"status": "success", "TXNCURRENCY": "INR"})
+        self.assertEqual(result.outcome, "paid")
+
 
 class PaymentApiClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
     """Req 6: One shared aiohttp session -- no per-call session creation."""
