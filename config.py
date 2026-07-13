@@ -110,6 +110,53 @@ PAYMENT_FAILURE_RETRY_SECONDS = max(get_int_env("PAYMENT_FAILURE_RETRY_SECONDS",
 # after it was moved to review (provider unavailable or unresolved at expiry).
 PAYMENT_REVIEW_GRACE_MINUTES = max(get_int_env("PAYMENT_REVIEW_GRACE_MINUTES", 60), 5)
 
+# Maximum age (hours) of an order the owner may manually requeue via
+# /recheckorder.  Orders older than this limit are considered too stale to
+# recover: the dispute window with the provider is typically closed and
+# requeuing them is unlikely to succeed.  Minimum enforced: 1 hour.
+RECHECK_ORDER_MAX_AGE_HOURS = max(get_int_env("RECHECK_ORDER_MAX_AGE_HOURS", 24), 1)
+
+# ---------------------------------------------------------------------------
+# Operator-confirmed payment "paid" status values (services/payment_api.py)
+# ---------------------------------------------------------------------------
+# The Sellgram payment-status API's 200 response schema is completely
+# undocumented (the OpenAPI spec declares an empty ``{}`` schema -- no field
+# names, no value enumerations). The three strings below are NOT officially
+# confirmed by the provider's documentation. They are common status strings
+# used by comparable Indian UPI payment gateways and are shipped as a
+# deliberate, *operator-confirmed* default -- i.e. the operator running this
+# bot has chosen to trust them in the absence of an official contract, not
+# because Sellgram's docs prove they are correct.
+#
+# This is centralized here (not hardcoded inside payment_api.py) so the
+# trust decision is visible and auditable in one place, and so an operator
+# can withdraw trust without editing code:
+#   - Set CONFIRMED_PAID_STATUS_VALUES to a comma-separated subset of
+#     {"success", "txn_success", "paid"} to accept only those values.
+#   - Set CONFIRMED_PAID_STATUS_VALUES="" (empty) to fail closed entirely --
+#     no provider response will ever be treated as "paid" automatically.
+#   - Any value in the env var that is NOT already one of the three known
+#     candidates is dropped rather than accepted. Operators may narrow this
+#     allow-list; they may not invent new unconfirmed statuses through
+#     configuration -- only a verified provider response sample (updating
+#     this code and comment) can add a new confirmed value.
+_KNOWN_PAID_STATUS_CANDIDATES = frozenset({"success", "txn_success", "paid"})
+
+
+def _get_confirmed_paid_status_values() -> "frozenset[str]":
+    raw = os.getenv("CONFIRMED_PAID_STATUS_VALUES")
+    if raw is None:
+        # Env var not set at all -- use the documented operator-confirmed
+        # default (preserves existing behaviour for existing deployments).
+        return _KNOWN_PAID_STATUS_CANDIDATES
+    candidates = {value.strip().lower() for value in raw.split(",") if value.strip()}
+    # Fail closed against typos or invented values: only members of the
+    # fixed, known allow-list ever pass through, even if configured.
+    return frozenset(candidates & _KNOWN_PAID_STATUS_CANDIDATES)
+
+
+CONFIRMED_PAID_STATUS_VALUES = _get_confirmed_paid_status_values()
+
 
 def validate_config() -> None:
     """Validate required configuration values.

@@ -34,8 +34,13 @@ Paid / pending / failed values
     for production use. Until samples are received, automatic activation
     operates FAIL-CLOSED:
 
-    - Only an explicit, known string in ``_SUCCESS_STATUS_VALUES`` triggers
-      "paid". Boolean ``{"success": true}`` alone is NOT treated as proof of
+    - Only an explicit, known string in ``config.CONFIRMED_PAID_STATUS_VALUES``
+      triggers "paid". That set is centralized in ``config.py`` and clearly
+      marked there as an *operator-confirmed* trust decision, not an
+      officially documented contract -- see the comment above
+      ``CONFIRMED_PAID_STATUS_VALUES`` in config.py. If the operator clears
+      that setting, no response is ever treated as paid (fail closed).
+      Boolean ``{"success": true}`` alone is NOT treated as proof of
       payment — the official contract does not define this field and a generic
       success flag is insufficient evidence of a completed transaction.
     - Any other shape → "pending" (keep polling; never activate on ambiguity).
@@ -73,7 +78,20 @@ _CURRENCY_FIELD_CANDIDATES = ("currency", "txn_currency", "TXNCURRENCY")
 # Only INR is a valid currency for this integration.
 _EXPECTED_CURRENCY = "INR"
 
-_SUCCESS_STATUS_VALUES = {"success", "txn_success", "paid", "completed", "captured"}
+# NOTE: the "paid" status value mapping used to live here as a hardcoded
+# module constant (_SUCCESS_STATUS_VALUES). It has been moved to
+# ``config.CONFIRMED_PAID_STATUS_VALUES`` so the trust decision is
+# centralized, clearly labeled as operator-confirmed (not officially
+# documented by the provider), and can be narrowed or cleared entirely
+# (fail closed) without editing this file. See the comment above
+# ``CONFIRMED_PAID_STATUS_VALUES`` in config.py for the full rationale.
+#
+# "completed" and "captured" are intentionally NOT in the known-candidate
+# allow-list in config.py — they are not confirmed by the provider OpenAPI
+# spec (200 schema is completely empty: {}).  Only add a value there once a
+# real redacted paid-response sample confirms the exact field name and value
+# used by Sellgram.  Unconfirmed guesses are never a safe signal for
+# activating premium access.
 _PENDING_STATUS_VALUES = {"pending", "txn_pending", "processing", "initiated", "open"}
 _FAILURE_STATUS_VALUES = {
     "failure", "failed", "txn_failure", "cancelled", "canceled", "declined"
@@ -122,14 +140,29 @@ def _normalize_status_text(data: dict[str, Any]) -> Optional[str]:
 
 
 def _parse_amount(raw: Any) -> Optional[Decimal]:
-    """Parse an amount to Decimal.  Returns None on any failure, never raises.
+    """Parse an amount value to a finite, non-negative Decimal.
 
-    Accepts whole-INR formats such as 30, 30.00, "30", "30.00".
+    Returns ``None`` on any failure; never raises.
+
+    Accepted: whole-INR formats such as 30, 30.00, "30", "30.00", "30.50".
+    Rejected (returns None): dicts, lists, negative numbers, NaN, Infinity,
+    empty strings, and any non-numeric string.
+
+    Callers must distinguish ``amount_raw is None`` (field absent — skip check)
+    from ``amount_raw is not None and _parse_amount(amount_raw) is None``
+    (field present but invalid — fail closed).
     """
     if raw is None:
         return None
+    if isinstance(raw, (dict, list)):
+        return None
     try:
-        return Decimal(str(raw)).normalize()
+        d = Decimal(str(raw)).normalize()
+        if not d.is_finite():
+            return None
+        if d < Decimal(0):
+            return None
+        return d
     except (InvalidOperation, ValueError, TypeError):
         return None
 
@@ -184,7 +217,22 @@ def parse_status_response(payload: Any) -> PaymentStatusResult:
             )
             return PaymentStatusResult(outcome="pending", error_type="currency_mismatch")
 
-    if status_text in _SUCCESS_STATUS_VALUES:
+    if status_text in config.CONFIRMED_PAID_STATUS_VALUES:
+        # Fail closed when an amount field is present but could not be parsed.
+        # Silently treating it as None and skipping the amount comparison would
+        # allow a fraudulent paid response with a garbage amount field to
+        # activate premium.  Better to stay pending and let the operator
+        # investigate than to activate on incomplete evidence.
+        if amount_raw is not None and provider_amount is None:
+            log.warning(
+                "Payment API: paid status but amount field is present and "
+                "unparseable (type=%s) — failing closed to prevent "
+                "fraudulent activation. Provide a redacted paid response "
+                "sample to confirm the correct amount field format.",
+                type(amount_raw).__name__,
+            )
+            return PaymentStatusResult(outcome="pending", error_type="invalid_amount")
+
         log.info(
             "Payment API: status=%r → PAID (ref=%s, amount=%s).",
             status_text,

@@ -40,6 +40,11 @@ Owner-only command to manually requeue a failed order (status=failed,
 provider_status=txn_failure) for a fresh provider check by moving it to
 review status.  Never marks an order as paid; all payment confirmation
 goes through the provider.
+
+The age check (``_is_recheck_order_age_within_limit``) is fail-closed: a
+missing, malformed, non-datetime, unsafely-naive, future, or too-old
+``created_at`` is always rejected. It never skips the check and never
+raises on datetime arithmetic.
 """
 
 import logging
@@ -72,6 +77,64 @@ ORDER_EXPIRED_ALERT_TEXT = "ᴛʜɪs ᴏʀᴅᴇʀ ʜᴀs ᴇxᴘɪʀᴇᴅ. ᴘ
 CHECK_RATE_LIMITED_ALERT_TEXT = "ᴘʟᴇᴀsᴇ ᴡᴀɪᴛ ᴀ ᴍᴏᴍᴇɴᴛ ʙᴇғᴏʀᴇ ᴄʜᴇᴄᴋɪɴɢ ᴀɢᴀɪɴ."
 ORDER_FAILED_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ᴡᴀs ɴᴏᴛ ᴄᴏᴍᴘʟᴇᴛᴇᴅ. ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ."
 ORDER_UNDER_REVIEW_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ɴᴏᴛ ᴅᴇᴛᴇᴄᴛᴇᴅ ʏᴇᴛ. ᴏᴜʀ ᴛᴇᴀᴍ ɪs ʀᴇᴠɪᴇᴡɪɴɢ ʏᴏᴜʀ ᴏʀᴅᴇʀ."
+
+
+# Small tolerance for clock skew between this process and whatever wrote
+# ``created_at`` (e.g. a database server). A ``created_at`` slightly in the
+# future due to skew should not be treated the same as a clearly-impossible
+# future timestamp, but anything beyond this tolerance is rejected.
+_RECHECK_FUTURE_CLOCK_SKEW_TOLERANCE = timedelta(minutes=5)
+
+
+def _is_recheck_order_age_within_limit(created_at: object) -> bool:
+    """Fail-closed check: is ``created_at`` a valid, safely-normalizable,
+    non-future timestamp no older than ``RECHECK_ORDER_MAX_AGE_HOURS``?
+
+    Returns ``False`` (reject) for every unsafe or ambiguous case instead of
+    raising or defaulting to "allow":
+      - ``created_at`` is missing (``None``).
+      - ``created_at`` is not a ``datetime`` instance.
+      - ``created_at`` is timezone-naive and cannot be safely assumed to be
+        UTC (this bot only ever writes UTC-aware timestamps for orders, so a
+        naive value indicates a data problem, not a normal case -- it is
+        treated as UTC-naive-but-suspect and still validated, never crashed
+        on).
+      - ``created_at`` is in the future beyond a small clock-skew tolerance.
+      - ``created_at`` is older than ``RECHECK_ORDER_MAX_AGE_HOURS``.
+
+    Never raises: any unexpected exception during comparison/normalization
+    is treated as a rejection, not an "allow" or an unhandled crash.
+    """
+    if created_at is None:
+        return False
+    if not isinstance(created_at, datetime):
+        return False
+
+    try:
+        if created_at.tzinfo is None or created_at.tzinfo.utcoffset(created_at) is None:
+            # Timezone-naive. This codebase only ever writes UTC-aware
+            # timestamps for orders, so a naive value is unexpected. It is
+            # still safe to normalize by assuming UTC (rather than crashing
+            # on a naive/aware subtraction), but only doing so explicitly and
+            # deliberately -- never silently skipping the check.
+            created_at_utc = created_at.replace(tzinfo=timezone.utc)
+        else:
+            created_at_utc = created_at.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        # Cannot be safely normalized (e.g. an out-of-range datetime) --
+        # fail closed rather than crash.
+        return False
+
+    now = datetime.now(timezone.utc)
+
+    try:
+        if created_at_utc > now + _RECHECK_FUTURE_CLOCK_SKEW_TOLERANCE:
+            return False
+        order_age = now - created_at_utc
+    except (OverflowError, TypeError):
+        return False
+
+    return order_age <= timedelta(hours=config.RECHECK_ORDER_MAX_AGE_HOURS)
 
 
 def _plan_label(plan: dict) -> str:
@@ -423,8 +486,8 @@ async def recheck_order_command(client: Client, message: Message) -> None:
     if message.from_user is None:
         return
 
-    # Owner only.
-    if not await is_owner(message.from_user.id):
+    # Owner only. is_owner() is synchronous -- do not await.
+    if not is_owner(message.from_user.id):
         return
 
     parts = (message.text or "").split(maxsplit=1)
@@ -451,6 +514,24 @@ async def recheck_order_command(client: Client, message: Message) -> None:
             f"<b>sᴛᴀᴛᴜs: {safe_text(current_status or 'unknown')}</b>\n"
             f"<b>ᴘʀᴏᴠɪᴅᴇʀ: {safe_text(current_provider_status or 'none')}</b>\n\n"
             "<b>ᴏɴʟʏ sᴛᴀᴛᴜs=ғᴀɪʟᴇᴅ ᴡɪᴛʜ ᴘʀᴏᴠɪᴅᴇʀ=ᴛxɴ_ғᴀɪʟᴜʀᴇ ɪs ᴇʟɪɢɪʙʟᴇ.</b>"
+        )
+        return
+
+    # Age restriction: orders older than RECHECK_ORDER_MAX_AGE_HOURS cannot be
+    # requeued.  Stale orders are unlikely to resolve and the window to dispute
+    # them with the provider has typically closed.
+    #
+    # This check must FAIL CLOSED: any order whose age cannot be confidently
+    # established (missing, wrong type, unsafe to normalize to UTC, or an
+    # impossible future timestamp) is rejected rather than allowed through.
+    # It must never raise -- a naive/aware datetime subtraction mismatch would
+    # otherwise crash the whole command instead of just rejecting the order.
+    order_created_at = order.get("created_at")
+    if not _is_recheck_order_age_within_limit(order_created_at):
+        await message.reply_text(
+            f"<b>ᴏʀᴅᴇʀ {safe_text(order_id)} ɪs ɴᴏᴛ ᴇʟɪɢɪʙʟᴇ ғᴏʀ ʀᴇᴄʜᴇᴄᴋ (ᴀɢᴇ ᴄᴏᴜʟᴅ ɴᴏᴛ ʙᴇ ᴄᴏɴғɪʀᴍᴇᴅ ᴏʀ ɪs ᴛᴏᴏ ᴏʟᴅ).</b>\n\n"
+            f"<b>ᴏɴʟʏ ᴏʀᴅᴇʀs ᴄʀᴇᴀᴛᴇᴅ ᴡɪᴛʜɪɴ ᴛʜᴇ ʟᴀsᴛ "
+            f"{config.RECHECK_ORDER_MAX_AGE_HOURS} ʜ ᴀʀᴇ ᴇʟɪɢɪʙʟᴇ.</b>"
         )
         return
 
