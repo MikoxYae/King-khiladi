@@ -4,12 +4,13 @@ unit-tested without a real MongoDB server.
 
 Not a full MongoDB emulator -- only supports the query/update shapes used
 in this codebase ($set, $setOnInsert, $inc, $unset, $addToSet, simple
-equality/$gt/$lte/$ne/$regex filters, sort/skip/limit, and a couple of
-aggregation stages).
+equality/$gt/$lte/$ne/$regex filters, sort/skip/limit, aggregation-pipeline
+updates, and a couple of aggregation stages).
 """
 
 import copy
 import re
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 
@@ -34,6 +35,14 @@ def _matches(document: dict[str, Any], query: dict[str, Any]) -> bool:
                     return False
                 if op == "$in" and value not in operand:
                     return False
+                if op == "$not":
+                    # $not:{$elemMatch:{$eq:val}} -- treat as "value not in list"
+                    sub = operand
+                    if isinstance(sub, dict) and "$elemMatch" in sub:
+                        elem = sub["$elemMatch"]
+                        if isinstance(elem, dict) and "$eq" in elem:
+                            if isinstance(value, list) and elem["$eq"] in value:
+                                return False
                 if op == "$regex":
                     flags = re.IGNORECASE if condition.get("$options") == "i" else 0
                     if value is None or not re.search(operand, value, flags):
@@ -48,6 +57,99 @@ def _matches(document: dict[str, Any], query: dict[str, Any]) -> bool:
             if value != condition:
                 return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# Aggregation expression evaluator (supports pipeline-style updates)
+# ---------------------------------------------------------------------------
+
+def _eval_expr(expr: Any, doc: dict[str, Any]) -> Any:
+    """Evaluate a MongoDB aggregation expression against a document."""
+    if isinstance(expr, dict):
+        if "$literal" in expr:
+            return expr["$literal"]
+
+        if "$ifNull" in expr:
+            for arg in expr["$ifNull"]:
+                val = _eval_expr(arg, doc)
+                if val is not None:
+                    return val
+            return None
+
+        if "$cond" in expr:
+            cond = expr["$cond"]
+            if isinstance(cond, dict):
+                if_val = _eval_expr(cond["if"], doc)
+                return _eval_expr(cond["then"] if if_val else cond["else"], doc)
+            else:  # list form: [if, then, else]
+                if_val = _eval_expr(cond[0], doc)
+                return _eval_expr(cond[1] if if_val else cond[2], doc)
+
+        if "$in" in expr:
+            needle = _eval_expr(expr["$in"][0], doc)
+            haystack = _eval_expr(expr["$in"][1], doc) or []
+            return needle in haystack
+
+        if "$concatArrays" in expr:
+            result: list = []
+            for arr_expr in expr["$concatArrays"]:
+                arr = _eval_expr(arr_expr, doc)
+                if arr is not None:
+                    result.extend(arr)
+            return result
+
+        if "$add" in expr:
+            args = [_eval_expr(a, doc) for a in expr["$add"]]
+            if len(args) == 2:
+                a0, a1 = args
+                if isinstance(a0, datetime) and isinstance(a1, (int, float)):
+                    return a0 + timedelta(milliseconds=a1)
+                if isinstance(a1, datetime) and isinstance(a0, (int, float)):
+                    return a1 + timedelta(milliseconds=a0)
+            # Fallback: numeric sum
+            return sum(a for a in args if a is not None)
+
+        if "$or" in expr:
+            return any(_eval_expr(a, doc) for a in expr["$or"])
+
+        if "$and" in expr:
+            return all(_eval_expr(a, doc) for a in expr["$and"])
+
+        if "$ne" in expr:
+            a, b = [_eval_expr(x, doc) for x in expr["$ne"]]
+            return a != b
+
+        if "$gt" in expr:
+            a, b = [_eval_expr(x, doc) for x in expr["$gt"]]
+            if a is None or b is None:
+                return False
+            return a > b
+
+        if "$not" in expr:
+            return not bool(_eval_expr(expr["$not"], doc))
+
+        if "$toBool" in expr:
+            return bool(_eval_expr(expr["$toBool"], doc))
+
+        # Unknown operator dict -- treat as literal dict
+        return expr
+
+    if isinstance(expr, str) and expr.startswith("$"):
+        # Field reference: "$fieldName"
+        return doc.get(expr[1:])
+
+    # Literal value (int, float, bool, None, str without "$", etc.)
+    return expr
+
+
+def _apply_pipeline(document: dict[str, Any], pipeline: list[dict[str, Any]]) -> None:
+    """Apply a MongoDB aggregation pipeline update to a document in-place."""
+    for stage in pipeline:
+        if "$set" in stage:
+            new_fields: dict[str, Any] = {}
+            for key, expr in stage["$set"].items():
+                new_fields[key] = _eval_expr(expr, document)
+            document.update(new_fields)
 
 
 def _apply_update(document: dict[str, Any], update: dict[str, Any]) -> None:
@@ -147,10 +249,13 @@ class FakeCollection:
         query = query or {}
         return _Cursor([d for d in self._documents if _matches(d, query)])
 
-    async def update_one(self, query: dict[str, Any], update: dict[str, Any], upsert: bool = False):
+    async def update_one(self, query: dict[str, Any], update: Any, upsert: bool = False):
         for document in self._documents:
             if _matches(document, query):
-                _apply_update(document, update)
+                if isinstance(update, list):
+                    _apply_pipeline(document, update)
+                else:
+                    _apply_update(document, update)
                 self._check_unique(document)
 
                 class _Result:
@@ -168,9 +273,12 @@ class FakeCollection:
             for key in list(new_document):
                 if key.startswith("$"):
                     del new_document[key]
-            if "$setOnInsert" in update:
-                new_document.update(update["$setOnInsert"])
-            _apply_update(new_document, update)
+            if isinstance(update, list):
+                _apply_pipeline(new_document, update)
+            else:
+                if "$setOnInsert" in update:
+                    new_document.update(update["$setOnInsert"])
+                _apply_update(new_document, update)
             if "_id" not in new_document:
                 new_document["_id"] = new_document.get("_id", self._new_id())
             self._check_unique(new_document)
@@ -212,7 +320,10 @@ class FakeCollection:
     async def find_one_and_update(self, query, update, return_document=None, upsert=False):
         for document in self._documents:
             if _matches(document, query):
-                _apply_update(document, update)
+                if isinstance(update, list):
+                    _apply_pipeline(document, update)
+                else:
+                    _apply_update(document, update)
                 self._check_unique(document)
                 return copy.deepcopy(document)
 
@@ -221,9 +332,12 @@ class FakeCollection:
             for key in list(new_document):
                 if key.startswith("$"):
                     del new_document[key]
-            if "$setOnInsert" in update:
-                new_document.update(update["$setOnInsert"])
-            _apply_update(new_document, update)
+            if isinstance(update, list):
+                _apply_pipeline(new_document, update)
+            else:
+                if "$setOnInsert" in update:
+                    new_document.update(update["$setOnInsert"])
+                _apply_update(new_document, update)
             if "_id" not in new_document:
                 new_document["_id"] = self._new_id()
             self._check_unique(new_document)

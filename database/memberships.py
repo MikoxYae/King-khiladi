@@ -1,19 +1,30 @@
 """Premium membership storage: activation, extension, and user-stats queries.
 
-Fulfillment idempotency
------------------------
-Every order that successfully activates a membership records its own
-``order_id`` in the membership's ``applied_order_ids`` list via ``$addToSet``.
-``activate_or_extend`` checks this list *before* extending so that a duplicate
-call for the same order (e.g. crash-recovery replay) is a no-op rather than
-a double-extension.
+Atomic fulfillment
+------------------
+``activate_or_extend`` uses a single MongoDB aggregation-pipeline
+``findOneAndUpdate`` (with ``upsert=True``) to both check idempotency and
+compute the new ``expires_at`` in one atomic server-side operation.
 
-Note: the primary idempotency guard is the ``order.fulfilled`` flag combined
-with the atomic ``claim_as_paid`` transition. The ``applied_order_ids`` check
-here is an additional defence-in-depth layer, not the sole guard.
+This eliminates the read-before-write race that could lose an extension when
+two distinct paid orders for the same user/product arrive concurrently: both
+concurrent writes derive ``expires_at`` from the *current* value of
+``expires_at`` in the document at the time of each write, not from a
+pre-read stale value.
+
+Idempotency is enforced via ``applied_order_ids``:
+
+* If ``order_id`` is already present in the array the pipeline sets leave
+  every field untouched (the update is a no-op for that order).
+* Otherwise the new extension is applied atomically and ``order_id`` is
+  appended to the array.
+
+The primary idempotency guard remains the ``order.fulfilled`` flag combined
+with ``claim_as_paid``; ``applied_order_ids`` is an additional defence-in-depth
+layer.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from bson import ObjectId
@@ -61,73 +72,146 @@ async def activate_or_extend(
     plan: dict[str, Any],
     order_id: str,
 ) -> dict[str, Any]:
-    """Idempotently activate or extend a product membership for a user.
+    """Atomically activate or extend a product membership for a user.
 
-    Idempotency: if ``order_id`` is already present in
-    ``membership.applied_order_ids`` (i.e. this exact order was already
-    applied), the existing membership document is returned unchanged.
+    Uses a MongoDB aggregation-pipeline update so that both the idempotency
+    check and the ``expires_at`` computation happen in a single atomic
+    server-side operation, eliminating the read-before-write race that
+    would lose an extension when two distinct paid orders arrive concurrently.
 
-    Extension rules:
-    - Lifetime plans always result in a lifetime membership.
+    Idempotency: if ``order_id`` is already in ``applied_order_ids`` the
+    pipeline is a complete no-op (every field expression returns the stored
+    value unchanged).
+
+    Extension rules (all enforced server-side):
+    - Lifetime plans result in a lifetime membership.
     - An existing lifetime membership is never downgraded by a later timed plan.
-    - A currently active timed membership is extended from its existing
-      expiry (stacking); an expired or absent membership starts fresh from now.
+    - A currently-active timed membership is extended from its stored ``expires_at``
+      (stacking); an expired or absent membership starts fresh from *now*.
 
-    The plan fields used here come from the caller's order snapshot -- callers
-    MUST pass the plan dict built from the order's own immutable fields
-    (``plan_name``, ``duration_days``, ``is_lifetime``, etc.), NOT a freshly
-    loaded catalog document, so that late catalog edits never retroactively
-    change what a paid order grants.
+    The plan fields come from the caller's order snapshot -- callers MUST pass
+    the plan dict built from the order's own immutable fields, NOT a freshly
+    loaded catalog document.
     """
     now = datetime.now(timezone.utc)
-    existing = await get_membership(user_id, product["_id"])
+    is_lifetime_plan = bool(plan["is_lifetime"])
+    # Duration expressed in milliseconds for the MongoDB $add operator.
+    duration_ms: int = int(plan["duration_days"]) * 24 * 3600 * 1000
 
-    # Idempotency check: same order already applied.
-    if existing and order_id in existing.get("applied_order_ids", []):
-        return existing
+    # Reusable sub-expressions -----------------------------------------------
 
-    is_lifetime = bool(plan["is_lifetime"])
-    if is_lifetime:
-        expires_at = None
-        started_at = existing["started_at"] if existing else now
-    elif existing and existing.get("is_lifetime"):
-        # Never downgrade lifetime to timed.
-        is_lifetime = True
-        expires_at = None
-        started_at = existing["started_at"]
-    else:
-        duration = timedelta(days=int(plan["duration_days"]))
-        if is_active(existing, now=now) and existing.get("expires_at"):
-            expires_at = existing["expires_at"] + duration
-            started_at = existing["started_at"]
-        else:
-            expires_at = now + duration
-            started_at = now
-
-    update = {
-        "$set": {
-            "user_id": user_id,
-            "product_id": product["_id"],
-            "product_code": product["code"],
-            "product_name": product["name"],
-            "plan_id": plan["_id"],
-            "plan_code": plan["code"],
-            "plan_name": plan["name"],
-            "status": "active",
-            "started_at": started_at,
-            "expires_at": expires_at,
-            "is_lifetime": is_lifetime,
-            "last_order_id": order_id,
-            "updated_at": now,
-        },
-        "$addToSet": {"applied_order_ids": order_id},
-        "$setOnInsert": {"source_order_id": order_id, "created_at": now},
+    # True when this exact order has already been applied (replay guard).
+    _already_applied = {
+        "$in": [order_id, {"$ifNull": ["$applied_order_ids", []]}]
     }
+
+    # True when the resulting membership should be lifetime:
+    # either the incoming plan is lifetime, or the existing doc already is.
+    _make_lifetime = {
+        "$or": [
+            {"$literal": is_lifetime_plan},
+            {"$ifNull": ["$is_lifetime", False]},
+        ]
+    }
+
+    # The base date from which to extend a timed membership:
+    # use the stored expires_at when it is still in the future, otherwise now.
+    _extend_base = {
+        "$cond": {
+            "if": {
+                "$and": [
+                    {"$ne": [{"$ifNull": ["$expires_at", None]}, None]},
+                    {"$gt": ["$expires_at", {"$literal": now}]},
+                ]
+            },
+            "then": "$expires_at",
+            "else": {"$literal": now},
+        }
+    }
+
+    # Aggregation pipeline update --------------------------------------------
+    update_pipeline = [
+        {
+            "$set": {
+                # Fields that are always safe to (re-)set regardless of replay.
+                "user_id": user_id,
+                "product_id": product["_id"],
+                "product_code": product["code"],
+                "product_name": product["name"],
+                "plan_id": plan["_id"],
+                "plan_code": plan["code"],
+                "plan_name": plan["name"],
+                "status": "active",
+                # On-insert-only equivalents (preserved if already present).
+                "created_at": {"$ifNull": ["$created_at", {"$literal": now}]},
+                "source_order_id": {"$ifNull": ["$source_order_id", order_id]},
+                "started_at": {"$ifNull": ["$started_at", {"$literal": now}]},
+
+                # Fields that must NOT change on replay (order already applied).
+                "last_order_id": {
+                    "$cond": {
+                        "if": _already_applied,
+                        "then": "$last_order_id",
+                        "else": order_id,
+                    }
+                },
+                "updated_at": {
+                    "$cond": {
+                        "if": _already_applied,
+                        "then": "$updated_at",
+                        "else": {"$literal": now},
+                    }
+                },
+                "applied_order_ids": {
+                    "$cond": {
+                        "if": _already_applied,
+                        "then": "$applied_order_ids",
+                        "else": {
+                            "$concatArrays": [
+                                {"$ifNull": ["$applied_order_ids", []]},
+                                [order_id],
+                            ]
+                        },
+                    }
+                },
+                "is_lifetime": {
+                    "$cond": {
+                        "if": _already_applied,
+                        "then": "$is_lifetime",
+                        "else": {
+                            "$cond": {
+                                "if": _make_lifetime,
+                                "then": True,
+                                "else": False,
+                            }
+                        },
+                    }
+                },
+                "expires_at": {
+                    "$cond": {
+                        "if": _already_applied,
+                        "then": "$expires_at",  # replay: no change
+                        "else": {
+                            "$cond": {
+                                "if": _make_lifetime,
+                                "then": None,  # lifetime: no expiry
+                                "else": {
+                                    # Atomic stacking: add duration to
+                                    # max(current_expires_at, now).
+                                    "$add": [_extend_base, {"$literal": duration_ms}]
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    ]
 
     try:
         result = await _memberships().find_one_and_update(
             {"user_id": user_id, "product_id": product["_id"]},
-            update,
+            update_pipeline,
             upsert=True,
             return_document=ReturnDocument.AFTER,
         )

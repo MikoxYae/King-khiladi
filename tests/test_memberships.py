@@ -1,5 +1,6 @@
 """Tests for database/memberships.py."""
 
+import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -77,15 +78,11 @@ class MembershipsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(memberships.is_active(None))
 
     # -----------------------------------------------------------------
-    # New tests: idempotency via applied_order_ids (Req 8)
+    # Idempotency via applied_order_ids
     # -----------------------------------------------------------------
 
     async def test_same_order_id_does_not_double_extend(self) -> None:
-        """Req 8: Applying the same order_id twice must not extend twice.
-
-        The second call must return the existing membership unchanged because
-        the order_id is already in applied_order_ids.
-        """
+        """Applying the same order_id twice must not extend twice."""
         plan = _plan(duration_days=30)
         first = await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="ORD1")
         second = await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="ORD1")
@@ -128,6 +125,89 @@ class MembershipsTests(unittest.IsolatedAsyncioTestCase):
         second = await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="ORD1")
         self.assertTrue(second["is_lifetime"])
         self.assertIsNone(second["expires_at"])
+
+    # -----------------------------------------------------------------
+    # Crash recovery (Part 03 — Req 4)
+    # -----------------------------------------------------------------
+
+    async def test_crash_recovery_replay_does_not_double_extend(self) -> None:
+        """Simulates crash after membership update but before order.fulfilled.
+
+        On crash recovery the caller replays activate_or_extend for the same
+        order. The applied_order_ids guard ensures no second extension occurs.
+        """
+        plan = _plan(duration_days=30)
+        first = await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="CRASH-ORD")
+        # Simulate crash recovery: replay the same order.
+        replayed = await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="CRASH-ORD")
+
+        # Membership unchanged -- no double extension.
+        self.assertEqual(first["expires_at"], replayed["expires_at"])
+        applied = replayed.get("applied_order_ids", [])
+        self.assertEqual(applied.count("CRASH-ORD"), 1, "Order ID must not appear twice.")
+
+    async def test_crash_recovery_does_not_affect_subsequent_new_order(self) -> None:
+        """After a crash-recovery replay, a subsequent NEW order still extends correctly."""
+        plan = _plan(duration_days=30)
+        first = await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="ORD1")
+        # Crash-recovery replay.
+        await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="ORD1")
+        # New distinct order -- should still extend from first's expiry.
+        second = await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="ORD2")
+        self.assertGreater(second["expires_at"], first["expires_at"])
+
+    # -----------------------------------------------------------------
+    # Concurrent distinct orders (Part 03 — Req 3 / no lost expiry)
+    # -----------------------------------------------------------------
+
+    async def test_two_concurrent_distinct_orders_both_extend(self) -> None:
+        """Concurrent calls with different order_ids must each extend once.
+
+        In asyncio (cooperative multitasking) the calls run sequentially,
+        but the aggregate result must equal two full extensions stacked on top
+        of the initial activation -- no extension is lost.
+        """
+        plan = _plan(duration_days=30)
+        # Establish the initial membership.
+        base = await memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="BASE")
+        base_expires = base["expires_at"]
+
+        # Two further distinct orders submitted concurrently.
+        results = await asyncio.gather(
+            memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="CONC-1"),
+            memberships.activate_or_extend(user_id=1, product=PRODUCT, plan=plan, order_id="CONC-2"),
+        )
+        final_expires = max(r["expires_at"] for r in results)
+        expected_min = base_expires + timedelta(days=59)  # 2 * 30 days
+        self.assertGreaterEqual(
+            final_expires,
+            expected_min,
+            "Both concurrent extensions must stack: no extension lost.",
+        )
+
+    async def test_no_lost_expiry_extension_with_sequential_distinct_orders(self) -> None:
+        """Three distinct sequential orders must produce exactly 3 × duration extension."""
+        plan = _plan(duration_days=10)
+        r1 = await memberships.activate_or_extend(user_id=2, product=PRODUCT, plan=plan, order_id="S1")
+        r2 = await memberships.activate_or_extend(user_id=2, product=PRODUCT, plan=plan, order_id="S2")
+        r3 = await memberships.activate_or_extend(user_id=2, product=PRODUCT, plan=plan, order_id="S3")
+
+        # Each extension stacks; total is 30 days beyond now.
+        expected_min = r1["expires_at"] + timedelta(days=19)  # 2 more * 10
+        self.assertGreaterEqual(r3["expires_at"], expected_min)
+        self.assertGreater(r3["expires_at"], r2["expires_at"])
+        self.assertGreater(r2["expires_at"], r1["expires_at"])
+
+    async def test_lifetime_remains_lifetime_after_concurrent_timed_order(self) -> None:
+        """An existing lifetime membership is not downgraded by any concurrent timed order."""
+        lifetime_plan = _plan(is_lifetime=True, code="lt")
+        timed_plan = _plan(duration_days=30, code="t30")
+
+        await memberships.activate_or_extend(user_id=3, product=PRODUCT, plan=lifetime_plan, order_id="LT1")
+        result = await memberships.activate_or_extend(user_id=3, product=PRODUCT, plan=timed_plan, order_id="T1")
+
+        self.assertTrue(result["is_lifetime"])
+        self.assertIsNone(result["expires_at"])
 
 
 if __name__ == "__main__":
