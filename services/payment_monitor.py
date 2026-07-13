@@ -3,45 +3,78 @@
 Polls the external payment-status API for every pending order that is due
 for a check, with bounded concurrency and exponential backoff on
 transport/API errors. Designed to survive a bot restart: all state lives in
-MongoDB (``orders`` collection), not in memory, so the monitor simply picks
-up where it left off.
+MongoDB (``orders`` collection), not in memory.
+
+Key design guarantees
+---------------------
+- **Per-order exception isolation**: one bad order never stops the whole tick.
+  Uses ``asyncio.gather(..., return_exceptions=True)`` with a per-order wrapper
+  that catches all non-CancelledError exceptions.
+- **Separate consecutive_errors counter**: transport/API errors increment a
+  dedicated ``consecutive_errors`` counter (not ``check_attempts``) to drive
+  capped exponential backoff. Valid provider responses (including pending) reset
+  it to 0 so recovery is immediate after a transient network issue.
+- **Order-ID validation**: if the provider's response includes an order ID that
+  does not match the local order, the order is moved to ``order_mismatch`` and
+  polling stops.
+- **Amount validation**: exact Decimal comparison with normalization (30 == 30.00).
+- **Final check before expiry**: before marking an order expired, the provider
+  is queried one last time. If the provider is temporarily unavailable, the
+  order is moved to ``review`` rather than silently expired.
+- **Permanent failure**: a provider-confirmed ``failed`` status stops polling and
+  updates the order to terminal status.
+- **QR message editing**: on paid, expired, failed, order-mismatch -- the stored
+  QR-code message (chat_id / message_id) is edited in place. Falls back to a
+  new DM if the edit fails.
+- **Monitor lifecycle**: ``_stopping`` is reset on each ``stop()`` so a fresh
+  ``start()`` always works on the same instance.
 """
 
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Optional
 
 from pyrogram import Client
-from pyrogram.errors import RPCError
+from pyrogram.errors import MessageNotModified, RPCError
 
 import config
 from database import orders, settings
-from services import payment_api
+from services.payment_api import PaymentApiClient, PaymentStatusResult
 from services.premium_service import fulfill_paid_order
 from utils import safe_text
 
 log = logging.getLogger("miko")
 
+# Capped exponential backoff steps for consecutive transport/API errors.
+# After _MAX_ERROR_STREAK consecutive errors the delay is capped at the last entry.
 _BACKOFF_STEPS_SECONDS = (10, 20, 40, 80, 160, 300)
-_MAX_ERROR_STREAK_BEFORE_FLOOR = len(_BACKOFF_STEPS_SECONDS) - 1
+_MAX_ERROR_STREAK = len(_BACKOFF_STEPS_SECONDS) - 1
 
 
 class PaymentMonitor:
     """Owns the polling loop's asyncio task and lets it be started/stopped
     cleanly alongside the bot's own lifecycle."""
 
-    def __init__(self, client: Client) -> None:
+    def __init__(self, client: Client, api_client: PaymentApiClient) -> None:
         self._client = client
+        self._api_client = api_client
         self._task: Optional[asyncio.Task] = None
+        # _stopping is replaced with a fresh Event on each start() so that
+        # stop() + start() on the same instance always works correctly.
         self._stopping = asyncio.Event()
 
     def start(self) -> None:
-        if self._task is not None:
+        """Start the monitor polling loop. No-op if already running."""
+        if self._task is not None and not self._task.done():
             return
+        # Always create a fresh stop event so a second start() after stop() works.
+        self._stopping = asyncio.Event()
         self._task = asyncio.create_task(self._run_loop(), name="payment-monitor")
 
     async def stop(self) -> None:
+        """Stop the monitor gracefully and wait for the task to finish."""
         self._stopping.set()
         if self._task is not None:
             self._task.cancel()
@@ -50,6 +83,8 @@ class PaymentMonitor:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        # Reset so the next start() begins with a clean event.
+        self._stopping = asyncio.Event()
 
     async def _run_loop(self) -> None:
         log.info("Payment monitor started (poll interval: %ss).", config.PAYMENT_POLL_INTERVAL)
@@ -66,91 +101,242 @@ class PaymentMonitor:
                 pass
 
     async def _run_once(self) -> None:
-        await self._expire_stale_orders()
+        current_settings = await settings.get_settings()
+        api_key: Optional[str] = current_settings.get("payment_api_key")
+
+        # Expiry check always runs, even without an api_key, since some orders
+        # may need to be moved to "review" state when the provider is unconfigured.
+        await self._expire_stale_orders(api_key=api_key)
+
+        if not api_key:
+            # Payments are disabled/unconfigured -- leave pending orders alone
+            # (they will still expire on their own TTL via the expiry handler).
+            return
 
         due_orders = await orders.list_due_pending_orders(limit=200)
         if not due_orders:
-            return
-
-        current_settings = await settings.get_settings()
-        api_key = current_settings.get("payment_api_key")
-        if not api_key:
-            # Payments were disabled/unconfigured after orders were created --
-            # leave them pending (they will still expire on their own TTL)
-            # rather than guessing a status.
             return
 
         semaphore = asyncio.Semaphore(config.PAYMENT_MAX_CONCURRENCY)
 
         async def _bounded_check(order: dict[str, Any]) -> None:
             async with semaphore:
-                await self._check_one_order(order, api_key=api_key)
+                try:
+                    await self._check_one_order(order, api_key=api_key)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - isolate per-order failures
+                    log.exception(
+                        "Unexpected error checking order %s; remaining orders continue.",
+                        order.get("order_id"),
+                    )
 
-        await asyncio.gather(*(_bounded_check(order) for order in due_orders))
-
-    async def _expire_stale_orders(self) -> None:
-        expired = await orders.list_expired_pending_orders(limit=200)
-        for order in expired:
-            moved = await orders.mark_expired(order["_id"])
-            if moved:
-                await self._notify_expired(order)
-
-    async def _notify_expired(self, order: dict[str, Any]) -> None:
-        text = (
-            "<b>ᴘᴀʏᴍᴇɴᴛ ᴡɪɴᴅᴏᴡ ᴇxᴘɪʀᴇᴅ</b>\n\n"
-            f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
-            "<b>ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ ғʀᴏᴍ ᴛʜᴇ ʙᴜʏ ᴍᴇɴᴜ.</b>"
+        # return_exceptions=True ensures one bad order task never aborts the gather.
+        results = await asyncio.gather(
+            *(_bounded_check(order) for order in due_orders),
+            return_exceptions=True,
         )
-        try:
-            await self._client.send_message(order["user_id"], text)
-        except RPCError as error:
-            log.warning("Could not notify user %s of expiry (%s).", order["user_id"], type(error).__name__)
-        except (ValueError, TypeError, OSError) as error:
-            log.warning("Could not notify user %s of expiry (%s).", order["user_id"], type(error).__name__)
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                log.error("Unhandled exception from monitor gather: %s", result)
+
+    # ------------------------------------------------------------------
+    # Expiry handling
+    # ------------------------------------------------------------------
+
+    async def _expire_stale_orders(self, *, api_key: Optional[str]) -> None:
+        """Expire pending orders past their TTL.
+
+        Before expiring each order, the provider is queried once more:
+        - Provider says paid  → process as paid (payment arrived at the last moment).
+        - Provider temporarily unavailable → move to ``review`` (staff must check).
+        - Provider says not paid / not configured → mark expired.
+        """
+        expired_orders = await orders.list_expired_pending_orders(limit=200)
+        for order in expired_orders:
+            try:
+                await self._handle_expiry(order, api_key=api_key)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - isolate per-order failures
+                log.exception("Error handling expiry for order %s.", order.get("order_id"))
+
+    async def _handle_expiry(self, order: dict[str, Any], *, api_key: Optional[str]) -> None:
+        if api_key and self._api_client.is_open:
+            result = await self._api_client.check_status(order["order_id"], api_key=api_key)
+
+            if result.outcome == "paid":
+                # Payment arrived just as the order was expiring -- process it normally.
+                await self._validate_and_claim(order, result)
+                return
+
+            if result.outcome == "error":
+                # Provider temporarily unavailable -- move to review rather than
+                # expire so staff can confirm or refund manually.
+                moved = await orders.mark_as_review(
+                    order["_id"],
+                    reason=result.error_type or "provider_unavailable_at_expiry",
+                )
+                if moved:
+                    await self._edit_or_send(
+                        order,
+                        "<b>ᴘᴀʏᴍᴇɴᴛ ᴜɴᴅᴇʀ ʀᴇᴠɪᴇᴡ</b>\n\n"
+                        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                        "<b>ᴡᴇ ᴄᴏᴜʟᴅ ɴᴏᴛ ᴠᴇʀɪғʏ ʏᴏᴜʀ ᴘᴀʏᴍᴇɴᴛ ʀɪɢʜᴛ ɴᴏᴡ. "
+                        "ᴏᴜʀ ᴛᴇᴀᴍ ᴡɪʟʟ ᴄʜᴇᴄᴋ ᴀɴᴅ ᴀᴄᴛɪᴠᴀᴛᴇ ɪᴛ ᴍᴀɴᴜᴀʟʟʏ.</b>",
+                    )
+                return
+            # outcome is "pending", "not_found", or "failed" -- fall through to expire.
+
+        moved = await orders.mark_expired(order["_id"])
+        if moved:
+            await self._edit_or_send(
+                order,
+                "<b>ᴘᴀʏᴍᴇɴᴛ ᴡɪɴᴅᴏᴡ ᴇxᴘɪʀᴇᴅ</b>\n\n"
+                f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                "<b>ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ ғʀᴏᴍ ᴛʜᴇ ʙᴜʏ ᴍᴇɴᴜ.</b>",
+            )
+
+    # ------------------------------------------------------------------
+    # Per-order check
+    # ------------------------------------------------------------------
 
     async def _check_one_order(self, order: dict[str, Any], *, api_key: str) -> None:
-        result = await payment_api.check_status(order["order_id"], api_key=api_key)
+        result = await self._api_client.check_status(order["order_id"], api_key=api_key)
 
         if result.outcome == "paid":
-            if result.provider_amount is not None and result.provider_amount != order["amount"]:
-                log.error(
-                    "Payment API amount mismatch for order %s (expected %s); refusing to activate.",
-                    order["order_id"],
-                    order["amount"],
-                )
-                await self._reschedule(order, error_type="amount_mismatch")
-                return
-
-            if await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
-                log.error(
-                    "Payment reference reuse detected for order %s; refusing to activate.",
-                    order["order_id"],
-                )
-                await self._reschedule(order, error_type="duplicate_reference")
-                return
-
-            claimed = await orders.claim_as_paid(
-                order["_id"],
-                payment_reference=result.payment_reference,
-                provider_status=result.raw_status_text,
-            )
-            if claimed is None:
-                # Already claimed (paid/expired) by a concurrent check -- nothing more to do.
-                return
-
-            await fulfill_paid_order(self._client, claimed)
+            await self._validate_and_claim(order, result)
             return
 
         if result.outcome == "failed":
-            await self._reschedule(order, provider_status=result.raw_status_text)
+            # Provider confirmed permanent failure -- stop polling.
+            moved = await orders.mark_as_failed(order["_id"], provider_status=result.raw_status_text)
+            if moved:
+                await self._edit_or_send(
+                    order,
+                    "<b>ᴘᴀʏᴍᴇɴᴛ ғᴀɪʟᴇᴅ</b>\n\n"
+                    f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                    "<b>ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ ғʀᴏᴍ ᴛʜᴇ ʙᴜʏ ᴍᴇɴᴜ.</b>",
+                )
             return
 
-        if result.outcome == "not_found":
-            await self._reschedule(order, error_type="not_found")
-            return
+        # "pending" / "not_found" → valid provider response, reset error counter.
+        # "error" → transport/API error, increment error counter for backoff.
+        is_error = result.outcome == "error"
+        await self._reschedule(
+            order,
+            provider_status=result.raw_status_text,
+            error_type=result.error_type,
+            reset_consecutive_errors=not is_error,
+            increment_consecutive_errors=is_error,
+        )
 
-        # "pending" or "error" -- keep polling with backoff on errors.
-        await self._reschedule(order, provider_status=result.raw_status_text, error_type=result.error_type)
+    # ------------------------------------------------------------------
+    # Payment validation + claiming
+    # ------------------------------------------------------------------
+
+    async def _validate_and_claim(
+        self, order: dict[str, Any], result: PaymentStatusResult
+    ) -> bool:
+        """Run all payment-safety checks, then atomically claim the order.
+
+        Checks (in order):
+          1. Provider order ID (when present) must match our local order ID.
+          2. Provider amount (when present) must match the order amount exactly.
+          3. Payment reference must not have been used by another order.
+
+        Any failed check moves the order to a terminal error state and stops
+        polling. Returns True if payment was accepted and processed.
+        """
+        # 1. Provider order ID cross-check.
+        if (
+            result.provider_order_id is not None
+            and result.provider_order_id != order["order_id"]
+        ):
+            log.error(
+                "Provider order ID %r does not match local order ID %r; refusing to activate.",
+                result.provider_order_id,
+                order["order_id"],
+            )
+            moved = await orders.mark_as_order_mismatch(order["_id"])
+            if moved:
+                await self._edit_or_send(
+                    order,
+                    "<b>ᴘᴀʏᴍᴇɴᴛ ᴅɪsᴄʀᴇᴘᴀɴᴄʏ</b>\n\n"
+                    f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                    "<b>ᴀ ᴘᴀʏᴍᴇɴᴛ ᴅɪsᴄʀᴇᴘᴀɴᴄʏ ᴡᴀs ᴅᴇᴛᴇᴄᴛᴇᴅ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.</b>",
+                )
+            return False
+
+        # 2. Amount cross-check (Decimal comparison with normalization).
+        if result.provider_amount is not None:
+            expected = Decimal(str(order["amount"])).normalize()
+            if result.provider_amount.normalize() != expected:
+                log.error(
+                    "Provider amount %s does not match order amount %s for %s; refusing to activate.",
+                    result.provider_amount,
+                    order["amount"],
+                    order["order_id"],
+                )
+                moved = await orders.mark_as_amount_mismatch(order["_id"])
+                if moved:
+                    await self._edit_or_send(
+                        order,
+                        "<b>ᴘᴀʏᴍᴇɴᴛ ᴀᴍᴏᴜɴᴛ ᴍɪsᴍᴀᴛᴄʜ</b>\n\n"
+                        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                        "<b>ᴛʜᴇ ᴘᴀɪᴅ ᴀᴍᴏᴜɴᴛ ᴅɪᴅ ɴᴏᴛ ᴍᴀᴛᴄʜ ᴛʜᴇ ᴏʀᴅᴇʀ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.</b>",
+                    )
+                return False
+
+        # 3. Payment reference uniqueness check.
+        if await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
+            log.error(
+                "Payment reference reuse detected for order %s; refusing to activate.",
+                order["order_id"],
+            )
+            # Reschedule (not terminal) -- the reference may legitimately resolve later
+            # if the first claim was a concurrent race, though this is very unusual.
+            await self._reschedule(
+                order,
+                error_type="duplicate_reference",
+                reset_consecutive_errors=False,
+                increment_consecutive_errors=False,
+            )
+            return False
+
+        # All checks passed -- atomically claim the order.
+        claimed = await orders.claim_as_paid(
+            order["_id"],
+            payment_reference=result.payment_reference,
+            provider_status=result.raw_status_text,
+        )
+        if claimed is None:
+            # Already claimed by a concurrent check (background monitor race) -- nothing to do.
+            return True
+
+        # Edit the QR message to show payment verified immediately.
+        duration_text = (
+            "ʟɪғᴇᴛɪᴍᴇ"
+            if claimed.get("is_lifetime")
+            else f"{claimed.get('duration_days', '?')} ᴅᴀʏs"
+        )
+        await self._edit_or_send(
+            claimed,
+            "<b>✅ ᴘᴀʏᴍᴇɴᴛ ᴠᴇʀɪғɪᴇᴅ</b>\n\n"
+            f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(claimed['order_id'])}</b>\n"
+            f"<b>ᴘʀᴏᴅᴜᴄᴛ: {safe_text(claimed['product_name'])}</b>\n"
+            f"<b>ᴘʟᴀɴ: {safe_text(claimed['plan_name'])}</b>\n"
+            f"<b>ᴅᴜʀᴀᴛɪᴏɴ: {duration_text}</b>\n\n"
+            "<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ɪs ʙᴇɪɴɢ ᴀᴄᴛɪᴠᴀᴛᴇᴅ...</b>",
+        )
+
+        # Activate the membership (idempotent -- safe to replay on crash recovery).
+        await fulfill_paid_order(self._client, claimed)
+        return True
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
 
     async def _reschedule(
         self,
@@ -158,17 +344,65 @@ class PaymentMonitor:
         *,
         provider_status: Optional[str] = None,
         error_type: Optional[str] = None,
+        reset_consecutive_errors: bool = False,
+        increment_consecutive_errors: bool = False,
     ) -> None:
-        streak = min(order.get("check_attempts", 0), _MAX_ERROR_STREAK_BEFORE_FLOOR)
-        delay_seconds = config.PAYMENT_POLL_INTERVAL if error_type is None else _BACKOFF_STEPS_SECONDS[streak]
+        if increment_consecutive_errors:
+            streak = min(order.get("consecutive_errors", 0), _MAX_ERROR_STREAK)
+            delay_seconds = _BACKOFF_STEPS_SECONDS[streak]
+        else:
+            delay_seconds = config.PAYMENT_POLL_INTERVAL
+
         next_check_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
         await orders.schedule_next_check(
             order["_id"],
             next_check_at=next_check_at,
             provider_status=provider_status,
             last_error_type=error_type,
+            reset_consecutive_errors=reset_consecutive_errors,
+            increment_consecutive_errors=increment_consecutive_errors,
         )
 
+    async def _edit_or_send(
+        self,
+        order: dict[str, Any],
+        text: str,
+        keyboard=None,
+    ) -> None:
+        """Try to edit the stored QR-code message caption in place.
+        Falls back to sending a new DM if the edit fails or no message is stored."""
+        chat_id = order.get("chat_id")
+        message_id = order.get("message_id")
+        user_id = order["user_id"]
+
+        if chat_id and message_id:
+            try:
+                await self._client.edit_message_caption(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=text,
+                    reply_markup=keyboard,
+                )
+                return
+            except MessageNotModified:
+                return  # Already shows the right content.
+            except (RPCError, ValueError, TypeError, OSError) as error:
+                log.warning(
+                    "Could not edit QR message for user %s (%s); falling back to new message.",
+                    user_id,
+                    type(error).__name__,
+                )
+
+        # Fallback: send a new DM.
+        try:
+            await self._client.send_message(user_id, text, reply_markup=keyboard)
+        except (RPCError, ValueError, TypeError, OSError) as error:
+            log.warning("Could not send status message to user %s (%s).", user_id, type(error).__name__)
+
+
+# ---------------------------------------------------------------------------
+# Startup crash recovery
+# ---------------------------------------------------------------------------
 
 async def reconcile_unfulfilled_orders(client: Client) -> None:
     """Startup crash-recovery: fulfill any order stuck at status=paid,

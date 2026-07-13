@@ -3,6 +3,16 @@
 An order snapshots the product/plan/amount at creation time, so later
 catalog edits (renaming a plan, changing its price) never retroactively
 change an in-flight or historical order.
+
+Status values:
+  pending        -- awaiting payment
+  paid           -- provider confirmed paid; pending membership activation
+  fulfilled      -- membership activated (terminal OK state)
+  expired        -- payment window closed without payment (terminal)
+  failed         -- provider confirmed permanent failure (terminal)
+  review         -- needs staff attention (ambiguous provider state at expiry)
+  order_mismatch -- provider returned a different order ID (terminal)
+  amount_mismatch -- provider amount did not match the order amount (terminal)
 """
 
 import secrets
@@ -19,6 +29,10 @@ from database.db import get_collection
 
 _ORDER_ID_ATTEMPTS = 5
 _LOOKUP_CODE_ATTEMPTS = 5
+
+# Minimum interval (seconds) between any two provider checks for the same order
+# -- enforced for manual Check Payment presses.
+MANUAL_CHECK_RATE_LIMIT_SECONDS = 15
 
 
 def _orders():
@@ -107,6 +121,12 @@ async def create_order(*, user_id: int, product: dict[str, Any], plan: dict[str,
             "paid_at": None,
             "next_check_at": now + timedelta(seconds=15),
             "check_attempts": 0,
+            # consecutive_errors tracks only transport/API errors (not valid
+            # provider responses). Reset to 0 after any valid response
+            # (including pending). Used for capped exponential backoff so that
+            # many ordinary pending checks don't accumulate maximum backoff
+            # from a single transient error.
+            "consecutive_errors": 0,
             "last_checked_at": None,
             "last_error_type": None,
             "chat_id": None,
@@ -185,7 +205,7 @@ async def list_unfulfilled_paid_orders(limit: int = 50) -> list[dict[str, Any]]:
 async def mark_expired(order_object_id: ObjectId) -> bool:
     """Atomically move a still-pending order to expired. Returns False if it
     was already claimed (paid) by a concurrent check -- callers must treat
-    that as "do nothing further", not as an error."""
+    that as 'do nothing further', not as an error."""
     try:
         result = await _orders().update_one(
             {"_id": order_object_id, "status": "pending"},
@@ -196,13 +216,91 @@ async def mark_expired(order_object_id: ObjectId) -> bool:
     return result.modified_count > 0
 
 
+async def mark_as_review(order_object_id: ObjectId, *, reason: str) -> bool:
+    """Move a pending order to 'review' when the provider is temporarily
+    unavailable at expiry -- neither confirmed paid nor confirmed unpaid."""
+    try:
+        result = await _orders().update_one(
+            {"_id": order_object_id, "status": "pending"},
+            {"$set": {
+                "status": "review",
+                "last_error_type": reason,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to mark order for review.") from error
+    return result.modified_count > 0
+
+
+async def mark_as_failed(order_object_id: ObjectId, *, provider_status: Optional[str] = None) -> bool:
+    """Mark an order as permanently failed (provider confirmed failure).
+    Stop all further polling."""
+    try:
+        result = await _orders().update_one(
+            {"_id": order_object_id, "status": "pending"},
+            {"$set": {
+                "status": "failed",
+                "provider_status": provider_status,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to mark order failed.") from error
+    return result.modified_count > 0
+
+
+async def mark_as_order_mismatch(order_object_id: ObjectId) -> bool:
+    """Mark an order where the provider returned a different order ID.
+    Stop polling -- this order requires staff review."""
+    try:
+        result = await _orders().update_one(
+            {"_id": order_object_id, "status": "pending"},
+            {"$set": {
+                "status": "order_mismatch",
+                "last_error_type": "order_id_mismatch",
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to mark order mismatch.") from error
+    return result.modified_count > 0
+
+
+async def mark_as_amount_mismatch(order_object_id: ObjectId) -> bool:
+    """Mark an order where the provider amount did not match. Stop polling."""
+    try:
+        result = await _orders().update_one(
+            {"_id": order_object_id, "status": "pending"},
+            {"$set": {
+                "status": "amount_mismatch",
+                "last_error_type": "amount_mismatch",
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to mark order amount mismatch.") from error
+    return result.modified_count > 0
+
+
 async def schedule_next_check(
     order_object_id: ObjectId,
     *,
     next_check_at: datetime,
     provider_status: Optional[str] = None,
     last_error_type: Optional[str] = None,
+    reset_consecutive_errors: bool = False,
+    increment_consecutive_errors: bool = False,
 ) -> None:
+    """Reschedule an order for its next provider check.
+
+    ``reset_consecutive_errors`` -- set True after any valid provider response
+        (including pending) to reset the backoff counter to 0.
+    ``increment_consecutive_errors`` -- set True after a transport/API error
+        (not a valid provider response) to advance the backoff counter.
+
+    Only one of reset/increment should be True at a time.
+    """
     now = datetime.now(timezone.utc)
     update: dict[str, Any] = {
         "next_check_at": next_check_at,
@@ -211,10 +309,17 @@ async def schedule_next_check(
         "provider_status": provider_status,
         "last_error_type": last_error_type,
     }
+    inc: dict[str, Any] = {"check_attempts": 1}
+
+    if reset_consecutive_errors:
+        update["consecutive_errors"] = 0
+    elif increment_consecutive_errors:
+        inc["consecutive_errors"] = 1
+
     try:
         await _orders().update_one(
             {"_id": order_object_id, "status": "pending"},
-            {"$set": update, "$inc": {"check_attempts": 1}},
+            {"$set": update, "$inc": inc},
         )
     except PyMongoError as error:
         raise RuntimeError("Failed to schedule next payment check.") from error
@@ -230,7 +335,7 @@ async def claim_as_paid(
 
     Returns the updated document, or ``None`` if it was no longer pending
     (already paid/expired by a concurrent check) -- callers must treat
-    ``None`` as "someone else already handled this order", never retry
+    ``None`` as 'someone else already handled this order', never retry
     fulfillment in that case.
     """
     now = datetime.now(timezone.utc)
@@ -281,3 +386,32 @@ async def is_payment_reference_used(payment_reference: Optional[str], *, exclude
     except PyMongoError as error:
         raise RuntimeError("Failed to check payment reference uniqueness.") from error
     return existing is not None
+
+
+async def try_acquire_check_lease(order_object_id: ObjectId) -> bool:
+    """Atomically try to acquire a short-lived check lease for an order.
+
+    Returns True if the lease was acquired (caller should proceed with the
+    provider check).  Returns False if the order was recently checked and
+    the rate limit window has not elapsed.
+
+    This prevents a manual button press and the background monitor from
+    running two provider checks on the same order concurrently.
+    """
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=MANUAL_CHECK_RATE_LIMIT_SECONDS)
+    try:
+        result = await _orders().update_one(
+            {
+                "_id": order_object_id,
+                "status": "pending",
+                "$or": [
+                    {"last_checked_at": None},
+                    {"last_checked_at": {"$lte": cutoff}},
+                ],
+            },
+            {"$set": {"last_checked_at": now, "updated_at": now}},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to acquire check lease.") from error
+    return result.modified_count > 0

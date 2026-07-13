@@ -3,8 +3,9 @@ API this project actually uses, so database/*.py repository modules can be
 unit-tested without a real MongoDB server.
 
 Not a full MongoDB emulator -- only supports the query/update shapes used
-in this codebase ($set, $setOnInsert, $inc, $unset, simple equality/$gt/$lte/
-$ne/$regex filters, sort/skip/limit, and a couple of aggregation stages).
+in this codebase ($set, $setOnInsert, $inc, $unset, $addToSet, simple
+equality/$gt/$lte/$ne/$regex filters, sort/skip/limit, and a couple of
+aggregation stages).
 """
 
 import copy
@@ -61,6 +62,13 @@ def _apply_update(document: dict[str, Any], update: dict[str, Any]) -> None:
         elif op == "$inc":
             for key, amount in fields.items():
                 document[key] = document.get(key, 0) + amount
+        elif op == "$addToSet":
+            for key, value in fields.items():
+                current = document.get(key)
+                if not isinstance(current, list):
+                    document[key] = []
+                if value not in document[key]:
+                    document[key].append(value)
         else:
             raise NotImplementedError(f"Unsupported update operator: {op}")
 

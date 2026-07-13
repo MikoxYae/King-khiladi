@@ -7,6 +7,14 @@ being treated as an ordinary message. This is the *only* plugin that reads
 the feature they belong to (settings_admins.py, settings_support.py,
 settings_payment.py, settings_premium.py) and are simply looked up here by
 the session's ``flow`` name.
+
+Command prefix handling (Req 19-20)
+------------------------------------
+All command/cancel handling respects all three configured prefixes
+(``/``, ``!``, ``.`` by default via ``config.COMMAND_PREFIXES``).  A message
+whose text starts with any configured prefix followed by a non-space character
+is treated as a command and is never swallowed by an active input session --
+it passes through to the appropriate command handler.
 """
 
 import logging
@@ -14,6 +22,7 @@ import logging
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
+import config
 from database.admins import is_staff
 from database.sessions import clear_session, get_session
 from plugins import settings_admins, settings_payment, settings_premium, settings_support
@@ -43,10 +52,34 @@ _FLOW_HANDLERS = {
 # *current* flow name at each step, not the whole sequence.
 
 
-@Client.on_message(filters.private & filters.text & ~filters.command(["cancel"]), group=1)
+def _looks_like_command(message: Message) -> bool:
+    """True when the message text starts with any configured command prefix.
+
+    Prevents command messages (e.g. ``!start``, ``.help``) from being silently
+    consumed by an active input session. All three configured prefixes are
+    checked (``/``, ``!``, ``.`` by default).
+    """
+    text = message.text
+    if not text:
+        return False
+    for prefix in config.COMMAND_PREFIXES:
+        if text.startswith(prefix) and len(text) > len(prefix) and not text[len(prefix)].isspace():
+            return True
+    return False
+
+
+@Client.on_message(filters.private & filters.text, group=1)
 async def settings_input_router(client: Client, message: Message) -> None:
     """Runs in group 1 (after group 0's command handlers) so /start, /help,
-    and /settings are never swallowed by an in-progress input session."""
+    and /settings are never swallowed by an in-progress input session.
+
+    Command-like messages (any prefix) are also explicitly rejected before
+    the session is even fetched, so they always reach the command handler."""
+    # Silently pass through any command-like message -- don't try to route it
+    # as session input. It will be handled by a group-0 command handler.
+    if _looks_like_command(message):
+        return
+
     user_id = message.from_user.id
 
     session = await get_session(user_id)
@@ -54,7 +87,7 @@ async def settings_input_router(client: Client, message: Message) -> None:
         return
 
     if not await is_staff(user_id):
-        # Staff status was revoked mid-flow -- silently drop the stale session.
+        # Staff status was revoked mid-flow -- clear the stale session.
         await clear_session(user_id)
         return
 
@@ -67,8 +100,13 @@ async def settings_input_router(client: Client, message: Message) -> None:
     await handler(client, message, session)
 
 
-@Client.on_message(filters.private & filters.command(["cancel"]), group=1)
+@Client.on_message(
+    filters.private & filters.command(["cancel"], prefixes=config.COMMAND_PREFIXES),
+    group=1,
+)
 async def settings_cancel_command(client: Client, message: Message) -> None:
+    """Cancel the current input flow. Accepts all configured prefixes
+    (e.g. ``/cancel``, ``!cancel``, ``.cancel``)."""
     session = await get_session(message.from_user.id)
     if session is None:
         await message.reply_text("<b>ɴᴏᴛʜɪɴɢ ᴛᴏ ᴄᴀɴᴄᴇʟ.</b>")

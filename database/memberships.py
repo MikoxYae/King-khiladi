@@ -1,4 +1,17 @@
-"""Premium membership storage: activation, extension, and user-stats queries."""
+"""Premium membership storage: activation, extension, and user-stats queries.
+
+Fulfillment idempotency
+-----------------------
+Every order that successfully activates a membership records its own
+``order_id`` in the membership's ``applied_order_ids`` list via ``$addToSet``.
+``activate_or_extend`` checks this list *before* extending so that a duplicate
+call for the same order (e.g. crash-recovery replay) is a no-op rather than
+a double-extension.
+
+Note: the primary idempotency guard is the ``order.fulfilled`` flag combined
+with the atomic ``claim_as_paid`` transition. The ``applied_order_ids`` check
+here is an additional defence-in-depth layer, not the sole guard.
+"""
 
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -48,26 +61,37 @@ async def activate_or_extend(
     plan: dict[str, Any],
     order_id: str,
 ) -> dict[str, Any]:
-    """Idempotently activate or extend a product's membership for a user.
+    """Idempotently activate or extend a product membership for a user.
 
-    Rules:
+    Idempotency: if ``order_id`` is already present in
+    ``membership.applied_order_ids`` (i.e. this exact order was already
+    applied), the existing membership document is returned unchanged.
+
+    Extension rules:
     - Lifetime plans always result in a lifetime membership.
     - An existing lifetime membership is never downgraded by a later timed plan.
     - A currently active timed membership is extended from its existing
       expiry (stacking); an expired or absent membership starts fresh from now.
 
-    Calling this twice for the *same* order would double-extend -- callers
-    (the payment monitor) must gate that by only calling this once per order,
-    guarded by the order's own ``fulfilled`` flag.
+    The plan fields used here come from the caller's order snapshot -- callers
+    MUST pass the plan dict built from the order's own immutable fields
+    (``plan_name``, ``duration_days``, ``is_lifetime``, etc.), NOT a freshly
+    loaded catalog document, so that late catalog edits never retroactively
+    change what a paid order grants.
     """
     now = datetime.now(timezone.utc)
     existing = await get_membership(user_id, product["_id"])
+
+    # Idempotency check: same order already applied.
+    if existing and order_id in existing.get("applied_order_ids", []):
+        return existing
 
     is_lifetime = bool(plan["is_lifetime"])
     if is_lifetime:
         expires_at = None
         started_at = existing["started_at"] if existing else now
     elif existing and existing.get("is_lifetime"):
+        # Never downgrade lifetime to timed.
         is_lifetime = True
         expires_at = None
         started_at = existing["started_at"]
@@ -81,25 +105,29 @@ async def activate_or_extend(
             started_at = now
 
     update = {
-        "user_id": user_id,
-        "product_id": product["_id"],
-        "product_code": product["code"],
-        "product_name": product["name"],
-        "plan_id": plan["_id"],
-        "plan_code": plan["code"],
-        "plan_name": plan["name"],
-        "status": "active",
-        "started_at": started_at,
-        "expires_at": expires_at,
-        "is_lifetime": is_lifetime,
-        "last_order_id": order_id,
-        "updated_at": now,
+        "$set": {
+            "user_id": user_id,
+            "product_id": product["_id"],
+            "product_code": product["code"],
+            "product_name": product["name"],
+            "plan_id": plan["_id"],
+            "plan_code": plan["code"],
+            "plan_name": plan["name"],
+            "status": "active",
+            "started_at": started_at,
+            "expires_at": expires_at,
+            "is_lifetime": is_lifetime,
+            "last_order_id": order_id,
+            "updated_at": now,
+        },
+        "$addToSet": {"applied_order_ids": order_id},
+        "$setOnInsert": {"source_order_id": order_id, "created_at": now},
     }
 
     try:
         result = await _memberships().find_one_and_update(
             {"user_id": user_id, "product_id": product["_id"]},
-            {"$set": update, "$setOnInsert": {"source_order_id": order_id, "created_at": now}},
+            update,
             upsert=True,
             return_document=ReturnDocument.AFTER,
         )

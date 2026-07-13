@@ -21,6 +21,7 @@ from pyrogram.enums import ParseMode
 
 import config
 from database.db import close_database, connect_database
+from services.payment_api import PaymentApiClient
 from services.payment_monitor import PaymentMonitor, reconcile_unfulfilled_orders
 
 logging.basicConfig(
@@ -52,6 +53,10 @@ class MikoBot(Client):
         self.bot_name: str = ""
         self.is_started: bool = False
         self.payment_monitor: Optional[PaymentMonitor] = None
+        # One shared HTTP session for all payment provider checks.
+        # Plugins that need to make provider calls (e.g. buy.py's manual check
+        # button) access this via client.payment_api_client.
+        self.payment_api_client: Optional[PaymentApiClient] = None
 
     async def start(self) -> "MikoBot":
         await super().start()
@@ -71,6 +76,11 @@ class MikoBot(Client):
 
         log.info("Logged in as %s (id: %s)", self.bot_name, self.bot_id)
 
+        # Open the shared HTTP session before the monitor starts. The session
+        # is closed in stop() even if startup fails partway through.
+        self.payment_api_client = PaymentApiClient()
+        await self.payment_api_client.open()
+
         # Crash recovery: any order that was already marked "paid" before a
         # previous process died, but never got its membership activated,
         # gets fulfilled now -- before the live monitor starts polling for
@@ -80,7 +90,7 @@ class MikoBot(Client):
         except Exception:  # noqa: BLE001 - must never block bot startup
             log.exception("Startup order reconciliation failed.")
 
-        self.payment_monitor = PaymentMonitor(self)
+        self.payment_monitor = PaymentMonitor(self, self.payment_api_client)
         self.payment_monitor.start()
 
         await self._send_startup_log()
@@ -91,6 +101,11 @@ class MikoBot(Client):
             if self.payment_monitor is not None:
                 await self.payment_monitor.stop()
                 self.payment_monitor = None
+            # Close the HTTP session after the monitor is fully stopped so no
+            # in-flight checks are cut off mid-request.
+            if self.payment_api_client is not None:
+                await self.payment_api_client.close()
+                self.payment_api_client = None
             await super().stop(*args, **kwargs)
         finally:
             self.is_started = False
@@ -123,11 +138,6 @@ class MikoBot(Client):
             # parse_mode is passed here.
             await self.send_message(config.LOG_CHANNEL, text)
         except Exception as error:  # noqa: BLE001 - fully optional, best-effort only
-            # Deliberately broad: this is an optional convenience log and
-            # must never stop the bot, regardless of failure type (Telegram
-            # error, network/OSError, timeout, etc.). Only the exception
-            # class is logged -- the message text could contain chat,
-            # connection, host, or network details.
             log.warning(
                 "Could not send the optional startup log (%s).",
                 type(error).__name__,

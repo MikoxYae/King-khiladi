@@ -1,3 +1,5 @@
+"""Tests for database/admins.py."""
+
 import unittest
 
 from database import admins
@@ -47,6 +49,46 @@ class AdminsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_random_user_is_not_staff(self) -> None:
         self.assertFalse(await admins.is_staff(123456789))
+
+    # -----------------------------------------------------------------
+    # New tests (Req 17)
+    # -----------------------------------------------------------------
+
+    async def test_admin_is_staff(self) -> None:
+        """An added admin is recognized as staff (is_staff returns True)."""
+        await admins.add_admin(777, added_by=1)
+        self.assertTrue(await admins.is_staff(777))
+        # But is NOT the owner.
+        self.assertFalse(admins.is_owner(777))
+
+    async def test_admin_can_be_removed_by_another_user(self) -> None:
+        """Req 17: an admin may be removed by another staff member (DB allows it)."""
+        owner_id = admins.is_owner.__globals__["config"].OWNER_ID
+        await admins.add_admin(888, added_by=owner_id)
+        removed = await admins.remove_admin(888, requested_by=owner_id)
+        self.assertTrue(removed)
+        self.assertFalse(await admins.is_admin(888))
+
+    async def test_removed_admin_is_no_longer_staff(self) -> None:
+        """After removal, is_staff must return False for the ex-admin."""
+        owner_id = admins.is_owner.__globals__["config"].OWNER_ID
+        await admins.add_admin(999, added_by=owner_id)
+        await admins.remove_admin(999, requested_by=owner_id)
+        self.assertFalse(await admins.is_staff(999))
+
+    async def test_multiple_admins_can_be_added_independently(self) -> None:
+        await admins.add_admin(100, added_by=1)
+        await admins.add_admin(200, added_by=1)
+        self.assertTrue(await admins.is_staff(100))
+        self.assertTrue(await admins.is_staff(200))
+
+    async def test_removing_one_admin_does_not_affect_another(self) -> None:
+        owner_id = admins.is_owner.__globals__["config"].OWNER_ID
+        await admins.add_admin(300, added_by=owner_id)
+        await admins.add_admin(400, added_by=owner_id)
+        await admins.remove_admin(300, requested_by=owner_id)
+        self.assertFalse(await admins.is_staff(300))
+        self.assertTrue(await admins.is_staff(400))
 
 
 if __name__ == "__main__":

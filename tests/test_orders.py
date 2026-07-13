@@ -1,4 +1,7 @@
+"""Tests for database/orders.py."""
+
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from database import catalog, orders
 from tests.fake_mongo import FakeDatabase
@@ -27,6 +30,10 @@ class OrdersTests(unittest.IsolatedAsyncioTestCase):
             created_by=1,
         )
         return product, plan
+
+    # -----------------------------------------------------------------
+    # Existing baseline tests (preserved)
+    # -----------------------------------------------------------------
 
     async def test_order_snapshots_product_and_plan_at_creation(self) -> None:
         product, plan = await self._make_product_and_plan(price=199)
@@ -86,6 +93,125 @@ class OrdersTests(unittest.IsolatedAsyncioTestCase):
         order_b = await orders.create_order(user_id=2, product=product, plan=plan)
         self.assertNotIn("payment_reference", order_a)
         self.assertNotIn("payment_reference", order_b)
+
+    # -----------------------------------------------------------------
+    # New tests
+    # -----------------------------------------------------------------
+
+    async def test_consecutive_errors_starts_at_zero(self) -> None:
+        """Req 10: new orders must have consecutive_errors=0."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        self.assertEqual(order.get("consecutive_errors", -1), 0)
+
+    async def test_schedule_next_check_increments_consecutive_errors(self) -> None:
+        """Req 10: transport/API errors must increment consecutive_errors."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        next_time = datetime.now(timezone.utc) + timedelta(seconds=10)
+
+        await orders.schedule_next_check(
+            order["_id"],
+            next_check_at=next_time,
+            increment_consecutive_errors=True,
+        )
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["consecutive_errors"], 1)
+
+    async def test_schedule_next_check_resets_consecutive_errors(self) -> None:
+        """Req 10: valid provider responses must reset consecutive_errors to 0."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        next_time = datetime.now(timezone.utc) + timedelta(seconds=10)
+
+        # Simulate two consecutive errors.
+        await orders.schedule_next_check(order["_id"], next_check_at=next_time, increment_consecutive_errors=True)
+        await orders.schedule_next_check(order["_id"], next_check_at=next_time, increment_consecutive_errors=True)
+
+        # Then a valid response.
+        await orders.schedule_next_check(order["_id"], next_check_at=next_time, reset_consecutive_errors=True)
+
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["consecutive_errors"], 0)
+
+    async def test_mark_as_failed_transitions_pending_order(self) -> None:
+        """Req 12: provider-confirmed failure must move order to 'failed'."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        moved = await orders.mark_as_failed(order["_id"], provider_status="failure")
+        self.assertTrue(moved)
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["status"], "failed")
+        self.assertEqual(refreshed["provider_status"], "failure")
+
+    async def test_mark_as_failed_does_not_affect_paid_order(self) -> None:
+        """mark_as_failed must only affect pending orders."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        await orders.claim_as_paid(order["_id"], payment_reference="T1", provider_status="success")
+        moved = await orders.mark_as_failed(order["_id"])
+        self.assertFalse(moved)
+
+    async def test_mark_as_review_transitions_pending_order(self) -> None:
+        """Req 11: provider unavailable at expiry → order moves to 'review'."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        moved = await orders.mark_as_review(order["_id"], reason="provider_unavailable")
+        self.assertTrue(moved)
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["status"], "review")
+        self.assertEqual(refreshed["last_error_type"], "provider_unavailable")
+
+    async def test_mark_as_order_mismatch_transitions_pending_order(self) -> None:
+        """Req 7: provider order ID mismatch → order moves to 'order_mismatch'."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        moved = await orders.mark_as_order_mismatch(order["_id"])
+        self.assertTrue(moved)
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["status"], "order_mismatch")
+
+    async def test_mark_as_amount_mismatch_transitions_pending_order(self) -> None:
+        """Req 4: provider amount mismatch → order moves to 'amount_mismatch'."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        moved = await orders.mark_as_amount_mismatch(order["_id"])
+        self.assertTrue(moved)
+        refreshed = await orders.get_order_by_order_id(order["order_id"])
+        self.assertEqual(refreshed["status"], "amount_mismatch")
+
+    async def test_check_lease_acquired_for_unchecked_order(self) -> None:
+        """Req 13: rate-limit check-lease acquired on first press."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        acquired = await orders.try_acquire_check_lease(order["_id"])
+        self.assertTrue(acquired)
+
+    async def test_check_lease_denied_within_rate_limit_window(self) -> None:
+        """Req 13: second manual check within the rate-limit window is denied."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        first = await orders.try_acquire_check_lease(order["_id"])
+        self.assertTrue(first)
+        second = await orders.try_acquire_check_lease(order["_id"])
+        self.assertFalse(second)
+
+    async def test_order_fields_include_duration_and_is_lifetime(self) -> None:
+        """Req 9: order snapshot must include duration_days and is_lifetime."""
+        product, plan = await self._make_product_and_plan(duration_days=7, is_lifetime=False)
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        self.assertEqual(order["duration_days"], 7)
+        self.assertFalse(order["is_lifetime"])
+
+    async def test_order_snapshot_has_product_and_plan_codes(self) -> None:
+        """Req 9: order snapshot contains product_code and plan_code for fulfillment."""
+        product, plan = await self._make_product_and_plan()
+        order = await orders.create_order(user_id=1, product=product, plan=plan)
+        self.assertIn("product_code", order)
+        self.assertIn("plan_code", order)
+        self.assertIn("product_name", order)
+        self.assertIn("plan_name", order)
 
 
 if __name__ == "__main__":

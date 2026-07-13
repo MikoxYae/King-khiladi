@@ -1,34 +1,36 @@
 """Client for the external payment-status API (``PAYMENT_API_BASE_URL``).
 
-IMPORTANT -- documented API ambiguity (read before changing this file):
+Official contract (confirmed from live OpenAPI spec at
+``{PAYMENT_API_BASE_URL}/openapi.json``, retrieved 2025-07-13):
 
-The live Swagger/OpenAPI document at ``{PAYMENT_API_BASE_URL}/openapi.json``
-(titled "Paytm Status API") defines exactly one endpoint::
+    GET /status/{order_id}?api_key=<key>[&merchant=<optional_merchant>]
 
-    GET /status/{order_id}?api_key=...&merchant=...
+    200 response schema: ``{}``  (completely empty -- no field names defined)
+    422: Validation Error
 
-Its 200 response schema is published as a completely empty JSON Schema
-object (``"schema": {}``) -- the API's own documentation does not specify
-*any* response field names or types. There is no way to resolve this
-ambiguity from the documentation alone.
+``merchant`` is **optional** per the spec (``"required": false``). No merchant
+setting is added because the contract does not require it.
 
-Given that, this module is deliberately written to FAIL CLOSED:
+The 200 response schema is empty -- we cannot confirm field names from the
+documentation alone. This module therefore operates in FAIL-CLOSED mode:
 
-- It never guesses that a payment succeeded. A response is only treated as
-  "paid" when it contains an explicit, unambiguous affirmative signal (see
-  ``_SUCCESS_STATUS_VALUES`` below) under one of a small set of
-  commonly-used field names for this class of UPI/Paytm status wrapper API.
-- Any other shape (missing fields, unrecognized status text, unexpected
-  types) is treated as "unknown" and mapped to ``pending`` -- i.e. keep
-  polling, never activate premium on ambiguous data.
-- Before relying on this in production, trigger one real payment and
-  inspect the logged raw response shape (temporarily, at DEBUG level, never
-  logging the api_key) to confirm the field names below match reality, and
-  narrow ``_SUCCESS_STATUS_VALUES`` / the field candidate lists accordingly.
+- A response is only treated as "paid" when it contains an explicit,
+  unambiguous string status in ``_SUCCESS_STATUS_VALUES`` under one of the
+  named fields. No boolean flag alone (e.g. ``{"success": true}``) is treated
+  as proof of payment, because the official contract does not define such a
+  field or its semantics.
+- Any other response shape is treated as "unknown" / "pending" -- keep polling,
+  never activate premium on ambiguous data.
+- Real response examples (unpaid, pending, paid) from the provider are required
+  to confirm the field names and narrow these heuristics for production use.
+
+``PaymentApiClient`` owns one shared ``aiohttp.ClientSession`` for the lifetime
+of the payment monitor so connections are reused across all status checks.
 """
 
 import logging
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 import aiohttp
@@ -37,19 +39,25 @@ import config
 
 log = logging.getLogger("miko")
 
-# Field names this wrapper API is *plausibly* using, based on common
-# Paytm/UPI status-check API conventions -- NOT confirmed by the published
-# schema (see module docstring). Checked in order; the first present field
-# wins for each concern.
+# Field names checked in order; the first present field wins for each concern.
+# These are heuristics -- none are confirmed by the empty 200 schema.
 _STATUS_FIELD_CANDIDATES = ("status", "payment_status", "txn_status", "STATUS")
-_SUCCESS_FIELD_CANDIDATES = ("success", "is_success", "paid")
-_REFERENCE_FIELD_CANDIDATES = ("txn_id", "transaction_id", "utr", "reference_id", "payment_reference", "TXNID")
+_REFERENCE_FIELD_CANDIDATES = (
+    "txn_id", "transaction_id", "utr", "reference_id", "payment_reference", "TXNID"
+)
 _AMOUNT_FIELD_CANDIDATES = ("amount", "txn_amount", "TXNAMOUNT")
 _ORDER_ID_FIELD_CANDIDATES = ("order_id", "orderId", "ORDERID")
 
 _SUCCESS_STATUS_VALUES = {"success", "txn_success", "paid", "completed", "captured"}
 _PENDING_STATUS_VALUES = {"pending", "txn_pending", "processing", "initiated", "open"}
-_FAILURE_STATUS_VALUES = {"failure", "failed", "txn_failure", "cancelled", "canceled", "declined"}
+_FAILURE_STATUS_VALUES = {
+    "failure", "failed", "txn_failure", "cancelled", "canceled", "declined"
+}
+
+# Session configuration
+_CONNECT_TIMEOUT = 5.0
+_READ_TIMEOUT = 10.0
+_TOTAL_TIMEOUT = 15.0
 
 
 @dataclass(frozen=True)
@@ -59,7 +67,8 @@ class PaymentStatusResult:
     # "paid" | "pending" | "failed" | "not_found" | "error"
     outcome: str
     payment_reference: Optional[str] = None
-    provider_amount: Optional[int] = None
+    # Stored as Decimal so callers can do exact comparison against int amounts.
+    provider_amount: Optional[Decimal] = None
     provider_order_id: Optional[str] = None
     raw_status_text: Optional[str] = None
     error_type: Optional[str] = None
@@ -73,42 +82,54 @@ def _first_present(data: dict[str, Any], candidates: tuple[str, ...]) -> Optiona
 
 
 def _normalize_status_text(data: dict[str, Any]) -> Optional[str]:
+    """Return the canonical lower-case status string, or None.
+
+    Only examines explicit string status fields. A boolean ``success`` field
+    is intentionally NOT treated as a payment signal -- the official contract
+    does not define this field, and ``{"success": true}`` alone is not proof
+    of payment received.
+    """
     status_value = _first_present(data, _STATUS_FIELD_CANDIDATES)
     if isinstance(status_value, str):
         return status_value.strip().lower()
-
-    success_value = _first_present(data, _SUCCESS_FIELD_CANDIDATES)
-    if isinstance(success_value, bool):
-        return "success" if success_value else "pending"
-
+    # Nothing else is treated as a status signal -- fail closed.
     return None
+
+
+def _parse_amount(raw: Any) -> Optional[Decimal]:
+    """Parse an amount to Decimal.  Returns None on any failure, never raises.
+
+    Accepts whole-INR formats such as 30, 30.00, "30", "30.00".
+    """
+    if raw is None:
+        return None
+    try:
+        return Decimal(str(raw)).normalize()
+    except (InvalidOperation, ValueError, TypeError):
+        return None
 
 
 def parse_status_response(payload: Any) -> PaymentStatusResult:
     """Pure function: turn a decoded JSON payload into a normalized,
-    fail-closed :class:`PaymentStatusResult`. Kept separate from the
+    fail-closed :class:`PaymentStatusResult`.  Kept separate from the
     network call so it is directly unit-testable."""
     if not isinstance(payload, dict):
         return PaymentStatusResult(outcome="pending", error_type="unrecognized_response_shape")
 
     status_text = _normalize_status_text(payload)
     reference = _first_present(payload, _REFERENCE_FIELD_CANDIDATES)
-    amount = _first_present(payload, _AMOUNT_FIELD_CANDIDATES)
+    amount_raw = _first_present(payload, _AMOUNT_FIELD_CANDIDATES)
     provider_order_id = _first_present(payload, _ORDER_ID_FIELD_CANDIDATES)
 
-    try:
-        amount_int = int(amount) if amount is not None else None
-    except (TypeError, ValueError):
-        amount_int = None
-
-    reference_str = str(reference) if reference is not None else None
-    provider_order_id_str = str(provider_order_id) if provider_order_id is not None else None
+    provider_amount = _parse_amount(amount_raw)
+    reference_str = str(reference).strip() if reference is not None else None
+    provider_order_id_str = str(provider_order_id).strip() if provider_order_id is not None else None
 
     if status_text in _SUCCESS_STATUS_VALUES:
         return PaymentStatusResult(
             outcome="paid",
             payment_reference=reference_str,
-            provider_amount=amount_int,
+            provider_amount=provider_amount,
             provider_order_id=provider_order_id_str,
             raw_status_text=status_text,
         )
@@ -119,21 +140,63 @@ def parse_status_response(payload: Any) -> PaymentStatusResult:
     if status_text in _PENDING_STATUS_VALUES:
         return PaymentStatusResult(outcome="pending", raw_status_text=status_text)
 
-    # Unrecognized or absent status text -- fail closed to "pending" rather
-    # than guessing. Keep polling; never activate premium on ambiguous data.
-    return PaymentStatusResult(outcome="pending", raw_status_text=status_text, error_type="ambiguous_status")
+    # Unrecognized or absent status text -- fail closed to "pending".
+    return PaymentStatusResult(
+        outcome="pending",
+        raw_status_text=status_text,
+        error_type="ambiguous_status",
+    )
 
 
-async def check_status(order_id: str, *, api_key: str, timeout_seconds: float = 15.0) -> PaymentStatusResult:
-    """Query the payment status API for one order. Never raises for
-    ordinary HTTP/network conditions -- callers get a normalized
-    :class:`PaymentStatusResult` in every case, including transport errors."""
-    url = f"{config.PAYMENT_API_BASE_URL}/status/{order_id}"
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+class PaymentApiClient:
+    """Owns one shared ``aiohttp.ClientSession`` for all payment status checks.
 
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, params={"api_key": api_key}) as response:
+    Lifecycle (managed by ``PaymentMonitor``):
+        1. Create one instance at bot startup.
+        2. Call ``open()`` before the first check.
+        3. Call ``check_status()`` for each order check.
+        4. Call ``close()`` during shutdown (even on partial startup failures).
+        5. Never close the session inside individual ``check_status()`` calls.
+        6. A fresh instance can be created and opened again after a clean close.
+    """
+
+    def __init__(self) -> None:
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def open(self) -> None:
+        """Open the shared HTTP session."""
+        if self._session is not None and not self._session.closed:
+            return  # Already open.
+        timeout = aiohttp.ClientTimeout(
+            total=_TOTAL_TIMEOUT, connect=_CONNECT_TIMEOUT, sock_read=_READ_TIMEOUT
+        )
+        self._session = aiohttp.ClientSession(timeout=timeout)
+
+    async def close(self) -> None:
+        """Close the shared HTTP session."""
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._session is not None and not self._session.closed
+
+    async def check_status(self, order_id: str, *, api_key: str) -> PaymentStatusResult:
+        """Query the payment-status API for one order using the shared session.
+
+        Never raises for ordinary HTTP/network conditions -- callers always
+        receive a normalized :class:`PaymentStatusResult`.  The full request
+        URL (which contains the api_key in the query string) is never logged.
+        """
+        if not self.is_open:
+            log.warning("PaymentApiClient.check_status called without an open session.")
+            return PaymentStatusResult(outcome="error", error_type="session_not_open")
+
+        url = f"{config.PAYMENT_API_BASE_URL}/status/{order_id}"
+
+        try:
+            async with self._session.get(url, params={"api_key": api_key}) as response:
                 if response.status == 404:
                     return PaymentStatusResult(outcome="not_found", error_type="http_404")
 
@@ -151,11 +214,11 @@ async def check_status(order_id: str, *, api_key: str, timeout_seconds: float = 
                     log.warning("Payment API returned a non-JSON response body.")
                     return PaymentStatusResult(outcome="error", error_type="invalid_json")
 
-    except aiohttp.ClientError as error:
-        log.warning("Payment API request failed (%s).", type(error).__name__)
-        return PaymentStatusResult(outcome="error", error_type=type(error).__name__)
-    except TimeoutError:
-        log.warning("Payment API request timed out.")
-        return PaymentStatusResult(outcome="error", error_type="timeout")
+        except aiohttp.ClientError as error:
+            log.warning("Payment API request failed (%s).", type(error).__name__)
+            return PaymentStatusResult(outcome="error", error_type=type(error).__name__)
+        except TimeoutError:
+            log.warning("Payment API request timed out.")
+            return PaymentStatusResult(outcome="error", error_type="timeout")
 
-    return parse_status_response(payload)
+        return parse_status_response(payload)
