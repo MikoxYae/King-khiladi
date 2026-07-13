@@ -7,6 +7,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 from database import catalog
 from database.sessions import clear_session, start_session, update_session
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, require_staff_callback, safe_answer_callback
+from plugins._settings_flow import delete_user_input, edit_session_menu
 from utils import clean_display_text, safe_text
 
 _MAX_NAME_LENGTH = 48
@@ -48,36 +49,70 @@ async def settings_premium_add_product_callback(client: Client, callback_query: 
         await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
         return
 
-    await start_session(callback_query.from_user.id, flow="add_product_name", step="awaiting_name")
+    await start_session(
+        callback_query.from_user.id,
+        flow="add_product_name",
+        step="awaiting_name",
+        menu_chat_id=message.chat.id,
+        menu_message_id=message.id,
+        return_view="premium_home",
+    )
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
         caption_or_text="<b>ᴀᴅᴅ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴘʀᴏᴅᴜᴄᴛ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
-        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:premium")]]),
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+        ),
     )
 
 
 async def handle_add_product_name_input(client: Client, message: Message, session: dict) -> None:
     name = clean_display_text(message.text, max_length=_MAX_NAME_LENGTH)
+    await delete_user_input(message)
+
     if name is None:
-        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʀᴏᴅᴜᴄᴛ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ᴀᴅᴅ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ɴᴀᴍᴇ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʀᴏᴅᴜᴄᴛ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     if await catalog.find_active_product_by_name(name) is not None:
-        await message.reply_text("<b>ᴀ ᴘʀᴏᴅᴜᴄᴛ ᴡɪᴛʜ ᴛʜɪs ɴᴀᴍᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ᴀᴅᴅ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n<b>ᴀ ᴘʀᴏᴅᴜᴄᴛ ᴡɪᴛʜ ᴛʜɪs ɴᴀᴍᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs. sᴇɴᴅ ᴀ ᴅɪғғᴇʀᴇɴᴛ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     product = await catalog.create_product(name, name, message.from_user.id)
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        f"<b>ᴘʀᴏᴅᴜᴄᴛ ᴄʀᴇᴀᴛᴇᴅ: {safe_text(name)}</b>\n\n<b>ɴᴏᴡ ᴀᴅᴅ ᴀᴛ ʟᴇᴀsᴛ ᴏɴᴇ ᴘʟᴀɴ.</b>",
-        reply_markup=InlineKeyboardMarkup(
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=(
+            f"<b>ᴘʀᴏᴅᴜᴄᴛ ᴄʀᴇᴀᴛᴇᴅ</b>\n\n"
+            f"<b>{safe_text(name)}</b>\n\n"
+            "<b>ɴᴏᴡ ᴀᴅᴅ ᴀᴛ ʟᴇᴀsᴛ ᴏɴᴇ ᴘʟᴀɴ.</b>"
+        ),
+        keyboard=InlineKeyboardMarkup(
             [[InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")]]
         ),
+        fallback_user_id=message.from_user.id,
     )
 
 
-async def _build_products_list() -> tuple[str, InlineKeyboardMarkup]:
+async def build_products_list() -> tuple[str, InlineKeyboardMarkup]:
     products = await catalog.list_all_products()
     if not products:
         text = "<b>ɴᴏ ᴘʀᴏᴅᴜᴄᴛs ʏᴇᴛ.</b>"
@@ -107,11 +142,11 @@ async def settings_premium_products_callback(client: Client, callback_query: Cal
         return
 
     await safe_answer_callback(callback_query)
-    text, keyboard = await _build_products_list()
+    text, keyboard = await build_products_list()
     await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
 
 
-def _product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
+def build_product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
     toggle_label = "ᴅɪsᴀʙʟᴇ" if product["enabled"] else "ᴇɴᴀʙʟᴇ"
     return InlineKeyboardMarkup(
         [
@@ -151,7 +186,7 @@ async def settings_premium_product_detail_callback(client: Client, callback_quer
     await edit_menu_message(
         message,
         caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>sᴛᴀᴛᴜs: {status}</b>",
-        keyboard=_product_detail_keyboard(product),
+        keyboard=build_product_detail_keyboard(product),
     )
 
 
@@ -175,7 +210,7 @@ async def settings_premium_toggle_product_callback(client: Client, callback_quer
     await edit_menu_message(
         message,
         caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>sᴛᴀᴛᴜs: {status}</b>",
-        keyboard=_product_detail_keyboard(product),
+        keyboard=build_product_detail_keyboard(product),
     )
 
 
@@ -194,7 +229,7 @@ async def settings_premium_remove_product_callback(client: Client, callback_quer
 
     await catalog.soft_delete_product(product["_id"], updated_by=callback_query.from_user.id)
     await safe_answer_callback(callback_query, "ᴘʀᴏᴅᴜᴄᴛ ʀᴇᴍᴏᴠᴇᴅ.", show_alert=True)
-    text, keyboard = await _build_products_list()
+    text, keyboard = await build_products_list()
     await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
 
 
@@ -216,48 +251,80 @@ async def settings_premium_rename_product_callback(client: Client, callback_quer
         flow="rename_product",
         step="awaiting_name",
         data={"product_id": str(product["_id"])},
+        menu_chat_id=message.chat.id,
+        menu_message_id=message.id,
+        return_view=f"product:{product['code']}",
     )
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
         caption_or_text="<b>ʀᴇɴᴀᴍᴇ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ɴᴇᴡ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
         keyboard=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data=f"settings:premium:product:{product['code']}")]]
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
         ),
     )
 
 
 async def handle_rename_product_input(client: Client, message: Message, session: dict) -> None:
     name = clean_display_text(message.text, max_length=_MAX_NAME_LENGTH)
+    await delete_user_input(message)
+
     if name is None:
-        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ʀᴇɴᴀᴍᴇ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ɴᴀᴍᴇ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     product_id = ObjectId(session["data"]["product_id"])
     product = await catalog.get_product_by_id(product_id)
     if product is None or product.get("deleted"):
         await clear_session(message.from_user.id)
-        await message.reply_text("<b>ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     duplicate = await catalog.find_active_product_by_name(name)
     if duplicate is not None and duplicate["_id"] != product_id:
-        await message.reply_text("<b>ᴀ ᴘʀᴏᴅᴜᴄᴛ ᴡɪᴛʜ ᴛʜɪs ɴᴀᴍᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ʀᴇɴᴀᴍᴇ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n<b>ᴀ ᴘʀᴏᴅᴜᴄᴛ ᴡɪᴛʜ ᴛʜɪs ɴᴀᴍᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs. sᴇɴᴅ ᴀ ᴅɪғғᴇʀᴇɴᴛ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     await catalog.update_product(product_id, {"name": name, "button_text": name}, updated_by=message.from_user.id)
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        f"<b>ᴘʀᴏᴅᴜᴄᴛ ʀᴇɴᴀᴍᴇᴅ ᴛᴏ: {safe_text(name)}</b>",
-        reply_markup=InlineKeyboardMarkup(
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=f"<b>ᴘʀᴏᴅᴜᴄᴛ ʀᴇɴᴀᴍᴇᴅ ᴛᴏ: {safe_text(name)}</b>",
+        keyboard=InlineKeyboardMarkup(
             [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:product:{product['code']}")]]
         ),
+        fallback_user_id=message.from_user.id,
     )
 
 
 # ------------------------------------------------------------------ plans --
 
-async def _build_plans_list(product: dict) -> tuple[str, InlineKeyboardMarkup]:
+async def build_plans_list(product: dict) -> tuple[str, InlineKeyboardMarkup]:
     plans = await catalog.list_all_plans(product["_id"])
     if not plans:
         text = f"<b>{safe_text(product['name'])}</b>\n\n<b>ɴᴏ ᴘʟᴀɴs ʏᴇᴛ.</b>"
@@ -295,7 +362,7 @@ async def settings_premium_plans_callback(client: Client, callback_query: Callba
         return
 
     await safe_answer_callback(callback_query)
-    text, keyboard = await _build_plans_list(product)
+    text, keyboard = await build_plans_list(product)
     await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
 
 
@@ -317,40 +384,69 @@ async def settings_premium_add_plan_callback(client: Client, callback_query: Cal
         flow="add_plan_name",
         step="awaiting_name",
         data={"product_id": str(product["_id"])},
+        menu_chat_id=message.chat.id,
+        menu_message_id=message.id,
+        return_view=f"plans:{product['code']}",
     )
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
         caption_or_text="<b>ᴀᴅᴅ ᴘʟᴀɴ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
         keyboard=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data=f"settings:premium:plans:{product['code']}")]]
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
         ),
     )
 
 
 async def handle_add_plan_name_input(client: Client, message: Message, session: dict) -> None:
     name = clean_display_text(message.text, max_length=_MAX_NAME_LENGTH)
+    await delete_user_input(message)
+
     if name is None:
-        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ᴀᴅᴅ ᴘʟᴀɴ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ɴᴀᴍᴇ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     data = dict(session["data"])
     data["name"] = name
     await update_session(message.from_user.id, flow="add_plan_duration", step="awaiting_duration", data=data)
-    await message.reply_text(
-        "<b>sᴇɴᴅ ᴛʜᴇ ᴅᴜʀᴀᴛɪᴏɴ ɪɴ ᴅᴀʏs, ᴏʀ sᴇɴᴅ \"lifetime\", ᴏʀ /cancel.</b>"
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text='<b>ᴀᴅᴅ ᴘʟᴀɴ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴅᴜʀᴀᴛɪᴏɴ ɪɴ ᴅᴀʏs, ᴏʀ sᴇɴᴅ "lifetime", ᴏʀ /cancel.</b>',
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+        ),
+        fallback_user_id=message.from_user.id,
     )
 
 
 async def handle_add_plan_duration_input(client: Client, message: Message, session: dict) -> None:
     raw = (message.text or "").strip().lower()
+    await delete_user_input(message)
+
     if raw == "lifetime":
         is_lifetime = True
         duration_days = 0
     else:
         if not raw.isdigit() or not (0 < int(raw) <= _MAX_DURATION_DAYS):
-            await message.reply_text(
-                f"<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍʙᴇʀ ᴏғ ᴅᴀʏs (1-{_MAX_DURATION_DAYS}) ᴏʀ \"lifetime\", ᴏʀ /cancel.</b>"
+            await edit_session_menu(
+                client,
+                session,
+                caption_or_text=(
+                    f'<b>ᴀᴅᴅ ᴘʟᴀɴ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ᴅᴜʀᴀᴛɪᴏɴ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍʙᴇʀ ᴏғ ᴅᴀʏs (1-{_MAX_DURATION_DAYS}) ᴏʀ "lifetime", ᴏʀ /cancel.</b>'
+                ),
+                keyboard=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+                ),
+                fallback_user_id=message.from_user.id,
             )
             return
         is_lifetime = False
@@ -360,13 +456,31 @@ async def handle_add_plan_duration_input(client: Client, message: Message, sessi
     data["is_lifetime"] = is_lifetime
     data["duration_days"] = duration_days
     await update_session(message.from_user.id, flow="add_plan_rate", step="awaiting_price", data=data)
-    await message.reply_text("<b>sᴇɴᴅ ᴛʜᴇ ᴘʀɪᴄᴇ ɪɴ ʀᴜᴘᴇᴇs (ᴡʜᴏʟᴇ ɴᴜᴍʙᴇʀ), ᴏʀ /cancel.</b>")
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text="<b>ᴀᴅᴅ ᴘʟᴀɴ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴘʀɪᴄᴇ ɪɴ ʀᴜᴘᴇᴇs (ᴡʜᴏʟᴇ ɴᴜᴍʙᴇʀ), ᴏʀ /cancel.</b>",
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+        ),
+        fallback_user_id=message.from_user.id,
+    )
 
 
 async def handle_add_plan_price_input(client: Client, message: Message, session: dict) -> None:
     raw = (message.text or "").strip()
+    await delete_user_input(message)
+
     if not raw.isdigit() or not (0 < int(raw) <= _MAX_PRICE):
-        await message.reply_text(f"<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴡʜᴏʟᴇ-ʀᴜᴘᴇᴇ ᴘʀɪᴄᴇ (1-{_MAX_PRICE}), ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text=f"<b>ᴀᴅᴅ ᴘʟᴀɴ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ᴘʀɪᴄᴇ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴡʜᴏʟᴇ-ʀᴜᴘᴇᴇ ᴘʀɪᴄᴇ (1-{_MAX_PRICE}), ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     data = session["data"]
@@ -374,7 +488,15 @@ async def handle_add_plan_price_input(client: Client, message: Message, session:
     product = await catalog.get_product_by_id(product_id)
     if product is None or product.get("deleted"):
         await clear_session(message.from_user.id)
-        await message.reply_text("<b>ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     plan = await catalog.create_plan(
@@ -386,18 +508,21 @@ async def handle_add_plan_price_input(client: Client, message: Message, session:
         created_by=message.from_user.id,
     )
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        f"<b>ᴘʟᴀɴ ᴄʀᴇᴀᴛᴇᴅ: {safe_text(plan['name'])}</b>",
-        reply_markup=InlineKeyboardMarkup(
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=f"<b>ᴘʟᴀɴ ᴄʀᴇᴀᴛᴇᴅ: {safe_text(plan['name'])}</b>",
+        keyboard=InlineKeyboardMarkup(
             [
                 [InlineKeyboardButton("ᴀᴅᴅ ᴀɴᴏᴛʜᴇʀ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")],
                 [InlineKeyboardButton("ғɪɴɪsʜ", callback_data=f"settings:premium:plans:{product['code']}")],
             ]
         ),
+        fallback_user_id=message.from_user.id,
     )
 
 
-def _plan_detail_keyboard(plan: dict, product_code: str) -> InlineKeyboardMarkup:
+def build_plan_detail_keyboard(plan: dict, product_code: str) -> InlineKeyboardMarkup:
     toggle_label = "ᴅɪsᴀʙʟᴇ" if plan["enabled"] else "ᴇɴᴀʙʟᴇ"
     return InlineKeyboardMarkup(
         [
@@ -411,15 +536,7 @@ def _plan_detail_keyboard(plan: dict, product_code: str) -> InlineKeyboardMarkup
     )
 
 
-async def _load_plan_or_alert(callback_query: CallbackQuery, code: str) -> dict | None:
-    plan = await catalog.get_plan_by_code(code)
-    if plan is None or plan.get("deleted"):
-        await safe_answer_callback(callback_query, "ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.", show_alert=True)
-        return None
-    return plan
-
-
-def _plan_detail_text(plan: dict) -> str:
+def build_plan_detail_text(plan: dict) -> str:
     duration = "ʟɪғᴇᴛɪᴍᴇ" if plan["is_lifetime"] else f"{plan['duration_days']} ᴅᴀʏs"
     status = "ᴇɴᴀʙʟᴇᴅ" if plan["enabled"] else "ᴅɪsᴀʙʟᴇᴅ"
     return (
@@ -428,6 +545,14 @@ def _plan_detail_text(plan: dict) -> str:
         f"<b>ᴘʀɪᴄᴇ: ₹{plan['price']}</b>\n"
         f"<b>sᴛᴀᴛᴜs: {status}</b>"
     )
+
+
+async def _load_plan_or_alert(callback_query: CallbackQuery, code: str) -> dict | None:
+    plan = await catalog.get_plan_by_code(code)
+    if plan is None or plan.get("deleted"):
+        await safe_answer_callback(callback_query, "ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.", show_alert=True)
+        return None
+    return plan
 
 
 @Client.on_callback_query(filters.regex(r"^settings:premium:plan:([0-9a-f]{6})$"))
@@ -447,8 +572,8 @@ async def settings_premium_plan_detail_callback(client: Client, callback_query: 
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
-        caption_or_text=_plan_detail_text(plan),
-        keyboard=_plan_detail_keyboard(plan, product["code"] if product else ""),
+        caption_or_text=build_plan_detail_text(plan),
+        keyboard=build_plan_detail_keyboard(plan, product["code"] if product else ""),
     )
 
 
@@ -472,8 +597,8 @@ async def settings_premium_toggle_plan_callback(client: Client, callback_query: 
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
-        caption_or_text=_plan_detail_text(plan),
-        keyboard=_plan_detail_keyboard(plan, product["code"] if product else ""),
+        caption_or_text=build_plan_detail_text(plan),
+        keyboard=build_plan_detail_keyboard(plan, product["code"] if product else ""),
     )
 
 
@@ -494,7 +619,7 @@ async def settings_premium_remove_plan_callback(client: Client, callback_query: 
     await catalog.soft_delete_plan(plan["_id"], updated_by=callback_query.from_user.id)
     await safe_answer_callback(callback_query, "ᴘʟᴀɴ ʀᴇᴍᴏᴠᴇᴅ.", show_alert=True)
     if product is not None:
-        text, keyboard = await _build_plans_list(product)
+        text, keyboard = await build_plans_list(product)
         await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
 
 
@@ -508,12 +633,22 @@ async def _start_edit_plan_flow(callback_query: CallbackQuery, *, flow: str, pro
     if plan is None:
         return
 
-    await start_session(callback_query.from_user.id, flow=flow, step="awaiting_value", data={"plan_id": str(plan["_id"])})
+    await start_session(
+        callback_query.from_user.id,
+        flow=flow,
+        step="awaiting_value",
+        data={"plan_id": str(plan["_id"])},
+        menu_chat_id=message.chat.id,
+        menu_message_id=message.id,
+        return_view=f"plan:{plan['code']}",
+    )
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
         caption_or_text=prompt,
-        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data=f"settings:premium:plan:{plan['code']}")]]),
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+        ),
     )
 
 
@@ -533,7 +668,7 @@ async def settings_premium_edit_plan_duration_callback(client: Client, callback_
     await _start_edit_plan_flow(
         callback_query,
         flow="edit_plan_duration",
-        prompt="<b>sᴇɴᴅ ᴛʜᴇ ɴᴇᴡ ᴅᴜʀᴀᴛɪᴏɴ ɪɴ ᴅᴀʏs, ᴏʀ \"lifetime\", ᴏʀ /cancel.</b>",
+        prompt='<b>sᴇɴᴅ ᴛʜᴇ ɴᴇᴡ ᴅᴜʀᴀᴛɪᴏɴ ɪɴ ᴅᴀʏs, ᴏʀ "lifetime", ᴏʀ /cancel.</b>',
     )
 
 
@@ -552,32 +687,65 @@ async def _load_edit_plan(session: dict) -> dict | None:
 
 async def handle_edit_plan_name_input(client: Client, message: Message, session: dict) -> None:
     name = clean_display_text(message.text, max_length=_MAX_NAME_LENGTH)
+    await delete_user_input(message)
+
     if name is None:
-        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ɪɴᴠᴀʟɪᴅ ɴᴀᴍᴇ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘʟᴀɴ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     plan = await _load_edit_plan(session)
     if plan is None or plan.get("deleted"):
         await clear_session(message.from_user.id)
-        await message.reply_text("<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     await catalog.update_plan(plan["_id"], {"name": name}, updated_by=message.from_user.id)
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        f"<b>ᴘʟᴀɴ ʀᴇɴᴀᴍᴇᴅ ᴛᴏ: {safe_text(name)}</b>",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]),
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=f"<b>ᴘʟᴀɴ ʀᴇɴᴀᴍᴇᴅ ᴛᴏ: {safe_text(name)}</b>",
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]
+        ),
+        fallback_user_id=message.from_user.id,
     )
 
 
 async def handle_edit_plan_duration_input(client: Client, message: Message, session: dict) -> None:
     raw = (message.text or "").strip().lower()
+    await delete_user_input(message)
+
     if raw == "lifetime":
         fields = {"is_lifetime": True, "duration_days": 0}
     else:
         if not raw.isdigit() or not (0 < int(raw) <= _MAX_DURATION_DAYS):
-            await message.reply_text(
-                f"<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍʙᴇʀ ᴏғ ᴅᴀʏs (1-{_MAX_DURATION_DAYS}) ᴏʀ \"lifetime\", ᴏʀ /cancel.</b>"
+            await edit_session_menu(
+                client,
+                session,
+                caption_or_text=(
+                    f'<b>ɪɴᴠᴀʟɪᴅ ᴅᴜʀᴀᴛɪᴏɴ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍʙᴇʀ ᴏғ ᴅᴀʏs (1-{_MAX_DURATION_DAYS}) ᴏʀ "lifetime", ᴏʀ /cancel.</b>'
+                ),
+                keyboard=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+                ),
+                fallback_user_id=message.from_user.id,
             )
             return
         fields = {"is_lifetime": False, "duration_days": int(raw)}
@@ -585,32 +753,68 @@ async def handle_edit_plan_duration_input(client: Client, message: Message, sess
     plan = await _load_edit_plan(session)
     if plan is None or plan.get("deleted"):
         await clear_session(message.from_user.id)
-        await message.reply_text("<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     await catalog.update_plan(plan["_id"], fields, updated_by=message.from_user.id)
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        "<b>ᴘʟᴀɴ ᴅᴜʀᴀᴛɪᴏɴ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]),
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text="<b>ᴘʟᴀɴ ᴅᴜʀᴀᴛɪᴏɴ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]
+        ),
+        fallback_user_id=message.from_user.id,
     )
 
 
 async def handle_edit_plan_rate_input(client: Client, message: Message, session: dict) -> None:
     raw = (message.text or "").strip()
+    await delete_user_input(message)
+
     if not raw.isdigit() or not (0 < int(raw) <= _MAX_PRICE):
-        await message.reply_text(f"<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴡʜᴏʟᴇ-ʀᴜᴘᴇᴇ ᴘʀɪᴄᴇ (1-{_MAX_PRICE}), ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text=f"<b>ɪɴᴠᴀʟɪᴅ ᴘʀɪᴄᴇ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴡʜᴏʟᴇ-ʀᴜᴘᴇᴇ ᴘʀɪᴄᴇ (1-{_MAX_PRICE}), ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     plan = await _load_edit_plan(session)
     if plan is None or plan.get("deleted"):
         await clear_session(message.from_user.id)
-        await message.reply_text("<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>ᴛʜɪs ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     await catalog.update_plan(plan["_id"], {"price": int(raw)}, updated_by=message.from_user.id)
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        "<b>ᴘʟᴀɴ ᴘʀɪᴄᴇ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]),
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text="<b>ᴘʟᴀɴ ᴘʀɪᴄᴇ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plan:{plan['code']}")]]
+        ),
+        fallback_user_id=message.from_user.id,
     )
