@@ -5,7 +5,7 @@ targeted ``$set`` so unrelated fields are never overwritten.
 """
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
 from pymongo.errors import PyMongoError
 
@@ -21,6 +21,9 @@ _DEFAULTS: dict[str, Any] = {
     "upi_id": None,
     "payee_name": None,
     "payment_api_key": None,
+    # payment_merchant is optional -- only sent to the provider when configured.
+    # Never shown to buyers; displayed masked in the Settings panel.
+    "payment_merchant": None,
     "payments_enabled": False,
     "updated_by": None,
     "updated_at": None,
@@ -84,7 +87,7 @@ def is_payment_configured(settings_doc: dict[str, Any]) -> bool:
     )
 
 
-def build_support_url(settings_doc: dict[str, Any]) -> str | None:
+def build_support_url(settings_doc: dict[str, Any]) -> Optional[str]:
     """Build a Telegram deep link to the configured support contact.
 
     Prefers a username link (works everywhere); falls back to a

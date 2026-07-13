@@ -1,4 +1,4 @@
-"""Settings > Payment: UPI ID, payee name, payment API key, enable/disable."""
+"""Settings > Payment: UPI ID, payee name, payment API key, merchant, enable/disable."""
 
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -13,6 +13,7 @@ from utils import clean_display_text, mask_secret, mask_upi_id, safe_text
 _MAX_UPI_ID_LENGTH = 64
 _MAX_PAYEE_NAME_LENGTH = 64
 _MAX_API_KEY_LENGTH = 256
+_MAX_MERCHANT_LENGTH = 128
 
 
 def get_payment_keyboard(*, payments_enabled: bool) -> InlineKeyboardMarkup:
@@ -22,6 +23,7 @@ def get_payment_keyboard(*, payments_enabled: bool) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("sᴇᴛ ᴜᴘɪ ɪᴅ", callback_data="settings:payment:set_upi")],
             [InlineKeyboardButton("sᴇᴛ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ", callback_data="settings:payment:set_payee")],
             [InlineKeyboardButton("sᴇᴛ ᴀᴘɪ ᴋᴇʏ", callback_data="settings:payment:set_key")],
+            [InlineKeyboardButton("sᴇᴛ ᴍᴇʀᴄʜᴀɴᴛ", callback_data="settings:payment:set_merchant")],
             [InlineKeyboardButton(toggle_label, callback_data="settings:payment:toggle")],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:home")],
         ]
@@ -33,17 +35,20 @@ async def build_payment_caption() -> tuple[str, bool]:
     configured = is_payment_configured(current_settings)
     payments_enabled = bool(current_settings.get("payments_enabled"))
 
+    merchant_display = mask_secret(current_settings.get("payment_merchant")) if current_settings.get("payment_merchant") else "ɴᴏᴛ sᴇᴛ (ᴏᴘᴛɪᴏɴᴀʟ)"
+
     lines = [
         "<b>ᴘᴀʏᴍᴇɴᴛ sᴇᴛᴛɪɴɢs</b>",
         "",
         f"<b>ᴜᴘɪ ɪᴅ: {safe_text(mask_upi_id(current_settings.get('upi_id')))}</b>",
         f"<b>ᴘᴀʏᴇᴇ ɴᴀᴍᴇ: {safe_text(current_settings.get('payee_name') or 'ɴᴏᴛ sᴇᴛ')}</b>",
         f"<b>ᴀᴘɪ ᴋᴇʏ: {safe_text(mask_secret(current_settings.get('payment_api_key')))}</b>",
+        f"<b>ᴍᴇʀᴄʜᴀɴᴛ: {safe_text(merchant_display)}</b>",
         f"<b>sᴛᴀᴛᴜs: {'ᴇɴᴀʙʟᴇᴅ' if payments_enabled else 'ᴅɪsᴀʙʟᴇᴅ'}</b>",
     ]
     if not configured:
         lines.append("")
-        lines.append("<b>sᴇᴛ ᴀʟʟ ᴛʜʀᴇᴇ ᴠᴀʟᴜᴇs ᴀʙᴏᴠᴇ ʙᴇғᴏʀᴇ ᴇɴᴀʙʟɪɴɢ ᴘᴀʏᴍᴇɴᴛs.</b>")
+        lines.append("<b>sᴇᴛ ᴜᴘɪ ɪᴅ, ᴘᴀʏᴇᴇ ɴᴀᴍᴇ ᴀɴᴅ ᴀᴘɪ ᴋᴇʏ ʙᴇғᴏʀᴇ ᴇɴᴀʙʟɪɴɢ ᴘᴀʏᴍᴇɴᴛs.</b>")
     return "\n".join(lines), payments_enabled
 
 
@@ -115,6 +120,22 @@ async def settings_payment_set_key_callback(client: Client, callback_query: Call
         callback_query,
         flow="set_api_key",
         prompt="<b>sᴇᴛ ᴀᴘɪ ᴋᴇʏ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴘᴀʏᴍᴇɴᴛ ᴀᴘɪ ᴋᴇʏ, ᴏʀ /cancel.</b>\n\n<b>ᴛʜɪs ᴍᴇssᴀɢᴇ ᴡɪʟʟ ɴᴏᴛ ʙᴇ ʟᴏɢɢᴇᴅ.</b>",
+    )
+
+
+@Client.on_callback_query(filters.regex("^settings:payment:set_merchant$"))
+async def settings_payment_set_merchant_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await _start_input_flow(
+        callback_query,
+        flow="set_merchant",
+        prompt=(
+            "<b>sᴇᴛ ᴍᴇʀᴄʜᴀɴᴛ</b>\n\n"
+            "<b>sᴇɴᴅ ᴛʜᴇ ᴍᴇʀᴄʜᴀɴᴛ ɪᴅᴇɴᴛɪғɪᴇʀ ᴘʀᴏᴠɪᴅᴇᴅ ʙʏ ʏᴏᴜʀ ᴘᴀʏᴍᴇɴᴛ ᴘʀᴏᴠɪᴅᴇʀ, ᴏʀ /cancel.</b>\n\n"
+            "<b>ᴛʜɪs ɪs ᴏᴘᴛɪᴏɴᴀʟ — ᴏɴʟʏ ᴄᴏɴғɪɢᴜʀᴇ ɪᴛ ɪғ ʏᴏᴜʀ ᴘʀᴏᴠɪᴅᴇʀ ʀᴇϙᴜɪʀᴇs ɪᴛ.</b>\n\n"
+            "<b>ᴛʜɪs ᴍᴇssᴀɢᴇ ᴡɪʟʟ ɴᴏᴛ ʙᴇ ʟᴏɢɢᴇᴅ.</b>"
+        ),
     )
 
 
@@ -226,6 +247,47 @@ async def handle_set_api_key_input(client: Client, message: Message, session: di
     await clear_session(message.from_user.id)
 
     # Show only masked status -- never repeat the raw key.
+    caption, payments_enabled = await build_payment_caption()
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=caption,
+        keyboard=get_payment_keyboard(payments_enabled=payments_enabled),
+        fallback_user_id=message.from_user.id,
+    )
+
+
+async def handle_set_merchant_input(client: Client, message: Message, session: dict) -> None:
+    """Handle the merchant identifier input.
+
+    The merchant value is deleted from chat best-effort before any other
+    action (same policy as the API key). It is never logged or shown in full
+    -- only masked in the Settings panel.
+    """
+    value = clean_display_text(message.text, max_length=_MAX_MERCHANT_LENGTH)
+
+    # Delete the raw merchant message first -- best-effort, before any other action.
+    await delete_user_input(message)
+
+    if value is None:
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text=(
+                "<b>sᴇᴛ ᴍᴇʀᴄʜᴀɴᴛ</b>\n\n"
+                "<b>ɪɴᴠᴀʟɪᴅ ᴠᴀʟᴜᴇ. sᴇɴᴅ ᴛʜᴇ ᴍᴇʀᴄʜᴀɴᴛ ɪᴅᴇɴᴛɪғɪᴇʀ, ᴏʀ /cancel.</b>"
+            ),
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
+        return
+
+    await update_settings({"payment_merchant": value}, updated_by=message.from_user.id)
+    await clear_session(message.from_user.id)
+
+    # Show only masked status -- never repeat the raw merchant value.
     caption, payments_enabled = await build_payment_caption()
     await edit_session_menu(
         client,

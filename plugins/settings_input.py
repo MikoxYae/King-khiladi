@@ -58,6 +58,7 @@ _FLOW_HANDLERS = {
     "set_upi_id": settings_payment.handle_set_upi_id_input,
     "set_payee_name": settings_payment.handle_set_payee_name_input,
     "set_api_key": settings_payment.handle_set_api_key_input,
+    "set_merchant": settings_payment.handle_set_merchant_input,
     "add_product_name": settings_premium.handle_add_product_name_input,
     "rename_product": settings_premium.handle_rename_product_input,
     "add_plan_name": settings_premium.handle_add_plan_name_input,
