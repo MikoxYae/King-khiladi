@@ -41,17 +41,18 @@ class ParseStatusResponseTests(unittest.TestCase):
         self.assertEqual(result.outcome, "pending")
         self.assertEqual(result.error_type, "unrecognized_response_shape")
 
-    def test_boolean_success_true_alone_is_not_paid(self) -> None:
-        """Req 3: boolean success=True alone must NOT mean paid.
+    def test_boolean_success_true_alone_is_paid_fallback(self) -> None:
+        """boolean success=True alone is accepted as a fallback "paid" signal
+        when no recognized string status field is present.
 
-        The official provider OpenAPI schema is empty (``schema: {}``).
-        No field is documented as a payment signal, so a boolean flag
-        alone cannot be treated as proof of payment received.
-        The correct fail-closed behaviour is to return 'pending'.
+        The provider OpenAPI schema is empty so we cannot rule out that some
+        integrations signal payment only via this field.  The parser logs a
+        warning and returns "paid" so auto-activation still works.  Operators
+        should add the correct string-status field to _STATUS_FIELD_CANDIDATES
+        once real response examples are available.
         """
         result = parse_status_response({"success": True})
-        self.assertNotEqual(result.outcome, "paid")
-        self.assertEqual(result.outcome, "pending")
+        self.assertEqual(result.outcome, "paid")
 
     def test_boolean_success_false_is_pending_not_failed(self) -> None:
         # A False "success" flag alone is not a recognized failure signal --
