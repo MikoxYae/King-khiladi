@@ -216,6 +216,11 @@ async def settings_premium_toggle_product_callback(client: Client, callback_quer
 
 @Client.on_callback_query(filters.regex(r"^settings:premium:remove:([0-9a-f]{6})$"))
 async def settings_premium_remove_product_callback(client: Client, callback_query: CallbackQuery) -> None:
+    """Step 1 of the remove-product flow: store confirmation in session and
+    show Confirm / Cancel buttons. The actual deletion happens in
+    ``settings_premium_confirm_remove_product_callback`` after the user
+    presses Confirm -- session state persists across bot restarts.
+    """
     if not await require_staff_callback(callback_query):
         return
     message = callback_query.message
@@ -227,6 +232,77 @@ async def settings_premium_remove_product_callback(client: Client, callback_quer
     if product is None:
         return
 
+    # Store the pending confirmation in the persistent session, NOT in a
+    # Python-level dict -- survives restarts.
+    await start_session(
+        callback_query.from_user.id,
+        flow="confirm_remove_product",
+        step="awaiting_confirm",
+        data={"product_id": str(product["_id"]), "product_code": product["code"]},
+        menu_chat_id=message.chat.id,
+        menu_message_id=message.id,
+        return_view=f"product:{product['code']}",
+    )
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text=(
+            f"<b>ʀᴇᴍᴏᴠᴇ ᴘʀᴏᴅᴜᴄᴛ</b>\n\n"
+            f"<b>{safe_text(product['name'])}</b>\n\n"
+            "<b>ᴛʜɪs ᴡɪʟʟ ʀᴇᴍᴏᴠᴇ ᴛʜᴇ ᴘʀᴏᴅᴜᴄᴛ ᴀɴᴅ ᴀʟʟ ɪᴛs ᴘʟᴀɴs. ᴀʀᴇ ʏᴏᴜ sᴜʀᴇ?</b>"
+        ),
+        keyboard=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "ᴄᴏɴғɪʀᴍ ʀᴇᴍᴏᴠᴇ",
+                        callback_data=f"settings:premium:confirm_remove:{product['code']}",
+                    ),
+                    InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel"),
+                ]
+            ]
+        ),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:confirm_remove:([0-9a-f]{6})$"))
+async def settings_premium_confirm_remove_product_callback(client: Client, callback_query: CallbackQuery) -> None:
+    """Step 2 of the remove-product flow: verify the session exists, then delete.
+
+    The session is the confirmation token -- if it is absent (expired or
+    already cleared) the operation is safely refused.
+    """
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    from database.sessions import get_session
+    session = await get_session(callback_query.from_user.id)
+    if session is None or session.get("flow") != "confirm_remove_product":
+        await safe_answer_callback(callback_query, "ᴄᴏɴғɪʀᴍᴀᴛɪᴏɴ ᴇxᴘɪʀᴇᴅ. ᴘʟᴇᴀsᴇ ᴛʀʏ ᴀɢᴀɪɴ.", show_alert=True)
+        return
+
+    product_code = callback_query.matches[0].group(1)
+    # Cross-check callback code vs session to prevent replay.
+    if session["data"].get("product_code") != product_code:
+        await safe_answer_callback(callback_query, "ᴄᴏɴғɪʀᴍᴀᴛɪᴏɴ ᴍɪsᴍᴀᴛᴄʜ. ᴘʟᴇᴀsᴇ ᴛʀʏ ᴀɢᴀɪɴ.", show_alert=True)
+        await clear_session(callback_query.from_user.id)
+        return
+
+    from bson import ObjectId as _ObjectId
+    product_id = _ObjectId(session["data"]["product_id"])
+    product = await catalog.get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        await clear_session(callback_query.from_user.id)
+        await safe_answer_callback(callback_query, "ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.", show_alert=True)
+        text, keyboard = await build_products_list()
+        await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
+        return
+
+    await clear_session(callback_query.from_user.id)
     await catalog.soft_delete_product(product["_id"], updated_by=callback_query.from_user.id)
     await safe_answer_callback(callback_query, "ᴘʀᴏᴅᴜᴄᴛ ʀᴇᴍᴏᴠᴇᴅ.", show_alert=True)
     text, keyboard = await build_products_list()
@@ -604,6 +680,10 @@ async def settings_premium_toggle_plan_callback(client: Client, callback_query: 
 
 @Client.on_callback_query(filters.regex(r"^settings:premium:removeplan:([0-9a-f]{6})$"))
 async def settings_premium_remove_plan_callback(client: Client, callback_query: CallbackQuery) -> None:
+    """Step 1 of the remove-plan flow: store confirmation in session and
+    show Confirm / Cancel buttons. Deletion happens in
+    ``settings_premium_confirm_remove_plan_callback``.
+    """
     if not await require_staff_callback(callback_query):
         return
     message = callback_query.message
@@ -616,6 +696,74 @@ async def settings_premium_remove_plan_callback(client: Client, callback_query: 
         return
     product = await catalog.get_product_by_id(plan["product_id"])
 
+    await start_session(
+        callback_query.from_user.id,
+        flow="confirm_remove_plan",
+        step="awaiting_confirm",
+        data={"plan_id": str(plan["_id"]), "plan_code": plan["code"]},
+        menu_chat_id=message.chat.id,
+        menu_message_id=message.id,
+        return_view=f"plans:{product['code'] if product else ''}",
+    )
+    await safe_answer_callback(callback_query)
+    duration_text = "ʟɪғᴇᴛɪᴍᴇ" if plan.get("is_lifetime") else f"{plan.get('duration_days', '?')}ᴅ"
+    await edit_menu_message(
+        message,
+        caption_or_text=(
+            f"<b>ʀᴇᴍᴏᴠᴇ ᴘʟᴀɴ</b>\n\n"
+            f"<b>{safe_text(plan['name'])} · {duration_text} · ₹{plan['price']}</b>\n\n"
+            "<b>ᴀʀᴇ ʏᴏᴜ sᴜʀᴇ ʏᴏᴜ ᴡᴀɴᴛ ᴛᴏ ʀᴇᴍᴏᴠᴇ ᴛʜɪs ᴘʟᴀɴ?</b>"
+        ),
+        keyboard=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "ᴄᴏɴғɪʀᴍ ʀᴇᴍᴏᴠᴇ",
+                        callback_data=f"settings:premium:confirm_removeplan:{plan['code']}",
+                    ),
+                    InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel"),
+                ]
+            ]
+        ),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:confirm_removeplan:([0-9a-f]{6})$"))
+async def settings_premium_confirm_remove_plan_callback(client: Client, callback_query: CallbackQuery) -> None:
+    """Step 2 of the remove-plan flow: verify session then delete.
+
+    The session is the confirmation token. If absent (expired or cleared),
+    the operation is safely refused.
+    """
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    from database.sessions import get_session
+    session = await get_session(callback_query.from_user.id)
+    if session is None or session.get("flow") != "confirm_remove_plan":
+        await safe_answer_callback(callback_query, "ᴄᴏɴғɪʀᴍᴀᴛɪᴏɴ ᴇxᴘɪʀᴇᴅ. ᴘʟᴇᴀsᴇ ᴛʀʏ ᴀɢᴀɪɴ.", show_alert=True)
+        return
+
+    plan_code = callback_query.matches[0].group(1)
+    if session["data"].get("plan_code") != plan_code:
+        await safe_answer_callback(callback_query, "ᴄᴏɴғɪʀᴍᴀᴛɪᴏɴ ᴍɪsᴍᴀᴛᴄʜ. ᴘʟᴇᴀsᴇ ᴛʀʏ ᴀɢᴀɪɴ.", show_alert=True)
+        await clear_session(callback_query.from_user.id)
+        return
+
+    from bson import ObjectId as _ObjectId
+    plan_id = _ObjectId(session["data"]["plan_id"])
+    plan = await catalog.get_plan_by_id(plan_id)
+    if plan is None or plan.get("deleted"):
+        await clear_session(callback_query.from_user.id)
+        await safe_answer_callback(callback_query, "ᴘʟᴀɴ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.", show_alert=True)
+        return
+
+    product = await catalog.get_product_by_id(plan["product_id"])
+    await clear_session(callback_query.from_user.id)
     await catalog.soft_delete_plan(plan["_id"], updated_by=callback_query.from_user.id)
     await safe_answer_callback(callback_query, "ᴘʟᴀɴ ʀᴇᴍᴏᴠᴇᴅ.", show_alert=True)
     if product is not None:

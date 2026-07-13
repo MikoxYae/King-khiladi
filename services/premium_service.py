@@ -21,17 +21,21 @@ Primary guard: ``order.fulfilled`` flag checked by callers (only orders with
 Secondary guard: ``memberships.activate_or_extend`` checks
 ``applied_order_ids`` and returns early if this ``order_id`` was already
 applied -- safe to replay on crash recovery without double-extension.
+
+Notification
+------------
+``fulfill_paid_order`` does NOT send a user notification. The payment monitor
+edits the QR-code message (or sends one fallback DM) as the single success
+notification. This prevents the double-message problem where the monitor
+edits the QR *and* premium_service sends a separate DM.
 """
 
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from bson import ObjectId
-from pyrogram import Client
-from pyrogram.errors import RPCError
 
 from database import memberships, orders
-from utils import safe_text
 
 log = logging.getLogger("miko")
 
@@ -60,7 +64,7 @@ def _product_from_order_snapshot(order: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def fulfill_paid_order(client: Optional[Client], order: dict[str, Any]) -> bool:
+async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> bool:
     """Activate/extend membership for a single paid, unfulfilled order.
 
     Uses the order's own snapshot fields -- never reloads from catalog.
@@ -69,6 +73,10 @@ async def fulfill_paid_order(client: Optional[Client], order: dict[str, Any]) ->
 
     Returns True on success. Never raises for expected error conditions --
     returns False and logs, so a single bad order never blocks the monitor loop.
+
+    The ``client`` parameter is accepted for API compatibility but is not
+    used for notification: the payment monitor is responsible for sending
+    the single success notification via ``_edit_or_send``.
     """
     order_object_id: ObjectId = order["_id"]
 
@@ -87,35 +95,4 @@ async def fulfill_paid_order(client: Optional[Client], order: dict[str, Any]) ->
         return False
 
     await orders.mark_fulfilled(order_object_id)
-
-    if client is not None:
-        await _notify_user(client, order, product, plan)
-
     return True
-
-
-async def _notify_user(
-    client: Client, order: dict[str, Any], product: dict[str, Any], plan: dict[str, Any]
-) -> None:
-    """Best-effort DM to the buyer confirming activation. Never raises --
-    a failed notification must not affect fulfillment, which already
-    happened by the time this runs."""
-    duration_line = (
-        "<b>ᴅᴜʀᴀᴛɪᴏɴ: ʟɪғᴇᴛɪᴍᴇ</b>"
-        if plan["is_lifetime"]
-        else f"<b>ᴅᴜʀᴀᴛɪᴏɴ: {plan['duration_days']} ᴅᴀʏs</b>"
-    )
-    text = (
-        "<b>ᴘᴀʏᴍᴇɴᴛ ᴠᴇʀɪғɪᴇᴅ</b>\n\n"
-        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n"
-        f"<b>ᴘʀᴏᴅᴜᴄᴛ: {safe_text(product['name'])}</b>\n"
-        f"<b>ᴘʟᴀɴ: {safe_text(plan['name'])}</b>\n"
-        f"{duration_line}\n\n"
-        "<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ʜᴀs ʙᴇᴇɴ ᴀᴄᴛɪᴠᴀᴛᴇᴅ.</b>"
-    )
-    try:
-        await client.send_message(order["user_id"], text)
-    except RPCError as error:
-        log.warning("Could not notify user %s of activation (%s).", order["user_id"], type(error).__name__)
-    except (ValueError, TypeError, OSError) as error:
-        log.warning("Could not notify user %s of activation (%s).", order["user_id"], type(error).__name__)

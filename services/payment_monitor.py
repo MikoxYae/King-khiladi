@@ -30,9 +30,11 @@ Key design guarantees
   rechecked within the grace period (``PAYMENT_REVIEW_GRACE_MINUTES``). A
   paid response from a review recheck proceeds through the normal fulfillment
   path. Non-paid responses reschedule the next recheck.
-- **QR message editing**: on paid, expired, failed, order-mismatch -- the stored
-  QR-code message (chat_id / message_id) is edited in place. Falls back to a
-  new DM if the edit fails.
+- **Single success notification**: on payment confirmed, ``fulfill_paid_order``
+  activates the membership, then the stored QR-code message is edited once
+  with the final "activated" status. A new DM is sent only when the edit fails
+  or no message reference is stored. ``premium_service`` does NOT send a
+  separate notification.
 - **Monitor lifecycle**: ``_stopping`` is reset on each ``stop()`` so a fresh
   ``start()`` always works on the same instance.
 """
@@ -128,7 +130,6 @@ class PaymentMonitor:
         if not due_orders and not due_review_orders:
             return
 
-        total = len(due_orders) + len(due_review_orders)
         log.info(
             "Payment monitor: checking %d pending + %d review order(s).",
             len(due_orders),
@@ -366,6 +367,13 @@ class PaymentMonitor:
 
         Any failed check moves the order to a terminal error state and stops
         polling. Returns True if payment was accepted and processed.
+
+        Single notification policy
+        --------------------------
+        After membership activation the QR-code message is edited once with the
+        final "activated" status. A new DM is sent only if the edit fails or
+        no message reference is stored. ``fulfill_paid_order`` does NOT send a
+        separate notification.
         """
         # 1. Provider order ID cross-check.
         if (
@@ -413,8 +421,6 @@ class PaymentMonitor:
                 "Payment reference reuse detected for order %s; refusing to activate.",
                 order["order_id"],
             )
-            # Reschedule (not terminal) -- the reference may legitimately resolve later
-            # if the first claim was a concurrent race, though this is very unusual.
             await self._reschedule(
                 order,
                 error_type="duplicate_reference",
@@ -433,7 +439,11 @@ class PaymentMonitor:
             # Already claimed by a concurrent check (background monitor race) -- nothing to do.
             return True
 
-        # Edit the QR message to show payment verified immediately.
+        # Activate the membership (idempotent -- safe to replay on crash recovery).
+        await fulfill_paid_order(self._client, claimed)
+
+        # Single success notification: edit the QR-code message with the final
+        # "activated" status. Falls back to one new DM only if the edit fails.
         duration_text = (
             "ʟɪғᴇᴛɪᴍᴇ"
             if claimed.get("is_lifetime")
@@ -446,11 +456,8 @@ class PaymentMonitor:
             f"<b>ᴘʀᴏᴅᴜᴄᴛ: {safe_text(claimed['product_name'])}</b>\n"
             f"<b>ᴘʟᴀɴ: {safe_text(claimed['plan_name'])}</b>\n"
             f"<b>ᴅᴜʀᴀᴛɪᴏɴ: {duration_text}</b>\n\n"
-            "<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ɪs ʙᴇɪɴɢ ᴀᴄᴛɪᴠᴀᴛᴇᴅ...</b>",
+            "<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ʜᴀs ʙᴇᴇɴ ᴀᴄᴛɪᴠᴀᴛᴇᴅ.</b>",
         )
-
-        # Activate the membership (idempotent -- safe to replay on crash recovery).
-        await fulfill_paid_order(self._client, claimed)
         return True
 
     # ------------------------------------------------------------------

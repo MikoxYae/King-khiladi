@@ -40,7 +40,9 @@ class MonitorLifecycleTests(unittest.IsolatedAsyncioTestCase):
         monitor, _, _ = _make_monitor()
         # Replace _run_loop with a coroutine that just waits so the task
         # doesn't terminate immediately.
-        monitor._run_loop = AsyncMock(side_effect=asyncio.sleep(999))
+        # Use a callable side_effect so the coroutine is created on each call
+        # (avoids "coroutine was never awaited" RuntimeWarning from eager creation).
+        monitor._run_loop = AsyncMock(side_effect=lambda: asyncio.sleep(999))
         monitor.start()
         try:
             self.assertIsNotNone(monitor._task)
@@ -50,7 +52,7 @@ class MonitorLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_start_twice_is_idempotent(self) -> None:
         monitor, _, _ = _make_monitor()
-        monitor._run_loop = AsyncMock(side_effect=asyncio.sleep(999))
+        monitor._run_loop = AsyncMock(side_effect=lambda: asyncio.sleep(999))
         monitor.start()
         task1 = monitor._task
         monitor.start()  # second call -- must be a no-op
@@ -62,7 +64,7 @@ class MonitorLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_cancels_task(self) -> None:
         monitor, _, _ = _make_monitor()
-        monitor._run_loop = AsyncMock(side_effect=asyncio.sleep(999))
+        monitor._run_loop = AsyncMock(side_effect=lambda: asyncio.sleep(999))
         monitor.start()
         await monitor.stop()
         self.assertIsNone(monitor._task)
@@ -70,7 +72,7 @@ class MonitorLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_resets_stopping_event_for_next_start(self) -> None:
         """Req 16: after stop(), start() must work again on the same instance."""
         monitor, _, _ = _make_monitor()
-        monitor._run_loop = AsyncMock(side_effect=asyncio.sleep(999))
+        monitor._run_loop = AsyncMock(side_effect=lambda: asyncio.sleep(999))
 
         monitor.start()
         await monitor.stop()
