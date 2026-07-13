@@ -62,7 +62,7 @@ class SingleNotificationTests(unittest.IsolatedAsyncioTestCase):
 
         result = PaymentStatusResult(
             outcome="paid",
-            provider_order_id=None,
+            provider_order_id="ORD-NOTIF-1",
             provider_amount=Decimal("99"),
             payment_reference="TXN-1",
         )
@@ -87,7 +87,7 @@ class SingleNotificationTests(unittest.IsolatedAsyncioTestCase):
 
         result = PaymentStatusResult(
             outcome="paid",
-            provider_order_id=None,
+            provider_order_id="ORD-NOTIF-1",
             provider_amount=Decimal("99"),
             payment_reference="TXN-2",
         )
@@ -113,7 +113,7 @@ class SingleNotificationTests(unittest.IsolatedAsyncioTestCase):
 
         result = PaymentStatusResult(
             outcome="paid",
-            provider_order_id=None,
+            provider_order_id="ORD-NOTIF-1",
             provider_amount=Decimal("99"),
             payment_reference="TXN-3",
         )
@@ -135,7 +135,7 @@ class SingleNotificationTests(unittest.IsolatedAsyncioTestCase):
 
         result = PaymentStatusResult(
             outcome="paid",
-            provider_order_id=None,
+            provider_order_id="ORD-NOTIF-1",
             provider_amount=Decimal("99"),
             payment_reference="TXN-4",
         )
@@ -171,7 +171,7 @@ class NoEmojiInSuccessTextTests(unittest.IsolatedAsyncioTestCase):
         order = _make_paid_order(chat_id=chat_id, message_id=message_id)
         result = PaymentStatusResult(
             outcome="paid",
-            provider_order_id=None,
+            provider_order_id="ORD-NOTIF-1",
             provider_amount=Decimal("99"),
             payment_reference="TXN-EMOJI",
         )

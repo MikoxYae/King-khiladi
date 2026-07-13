@@ -361,6 +361,8 @@ class ReviewOrderRecheckTests(unittest.IsolatedAsyncioTestCase):
             return_value=PaymentStatusResult(
                 outcome="paid",
                 payment_reference="TXN-REV-1",
+                provider_order_id="ORD-REV-1",
+                provider_amount=Decimal("199"),
                 raw_status_text="success",
             )
         )
@@ -464,6 +466,7 @@ class ReviewOrderRecheckTests(unittest.IsolatedAsyncioTestCase):
             mock_orders.list_expired_pending_orders = AsyncMock(return_value=[])
             mock_orders.list_due_pending_orders = AsyncMock(return_value=[pending_order])
             mock_orders.list_due_review_orders = AsyncMock(return_value=[review_order])
+            mock_orders.list_unfulfilled_paid_orders = AsyncMock(return_value=[])
 
             await monitor._run_once()
 
@@ -537,7 +540,7 @@ class ValidationTests(unittest.IsolatedAsyncioTestCase):
         }
         result = PaymentStatusResult(
             outcome="paid",
-            provider_order_id=None,
+            provider_order_id="LOCAL-ORDER",  # matches -- isolates the amount check
             provider_amount=Decimal("299"),  # wrong amount
         )
 
@@ -566,7 +569,7 @@ class ValidationTests(unittest.IsolatedAsyncioTestCase):
         }
         result = PaymentStatusResult(
             outcome="paid",
-            provider_order_id=None,
+            provider_order_id="LOCAL-ORDER",  # matches
             provider_amount=Decimal("30.00"),  # same as 30 after normalization
             payment_reference="TXN-1",
         )
@@ -583,6 +586,237 @@ class ValidationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(accepted)
         mock_orders.mark_as_amount_mismatch.assert_not_awaited()
+
+    async def test_status_only_paid_response_is_rejected_not_activated(self) -> None:
+        """Req: a bare recognized status (e.g. success) with no order ID,
+        amount, or reference must never be sufficient to activate premium."""
+        monitor, _, _ = _make_monitor()
+
+        order = {
+            "_id": "oid4",
+            "order_id": "LOCAL-ORDER",
+            "amount": 199,
+            "user_id": 1,
+            "status": "pending",
+            "chat_id": None,
+            "message_id": None,
+        }
+        result = PaymentStatusResult(outcome="paid", raw_status_text="success")
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.fulfill_paid_order", new_callable=AsyncMock) as mock_fulfill:
+            mock_orders.mark_as_review = AsyncMock(return_value=True)
+
+            accepted = await monitor._validate_and_claim(order, result)
+
+        self.assertFalse(accepted)
+        mock_orders.mark_as_review.assert_awaited_once()
+        mock_fulfill.assert_not_awaited()
+
+    async def test_missing_amount_moves_pending_order_to_review(self) -> None:
+        monitor, _, _ = _make_monitor()
+
+        order = {
+            "_id": "oid5",
+            "order_id": "LOCAL-ORDER",
+            "amount": 199,
+            "user_id": 1,
+            "status": "pending",
+            "chat_id": None,
+            "message_id": None,
+        }
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="LOCAL-ORDER",
+            payment_reference="TXN-1",
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.mark_as_review = AsyncMock(return_value=True)
+
+            accepted = await monitor._validate_and_claim(order, result)
+
+        self.assertFalse(accepted)
+        mock_orders.mark_as_review.assert_awaited_once()
+        reason_kwarg = mock_orders.mark_as_review.call_args.kwargs.get("reason", "")
+        self.assertIn("insufficient_payment_evidence", reason_kwarg)
+
+    async def test_missing_evidence_on_review_order_reschedules_instead_of_remarking(self) -> None:
+        """An order already under review should just be rescheduled, not
+        re-marked as review again."""
+        monitor, _, _ = _make_monitor()
+
+        order = {
+            "_id": "oid6",
+            "order_id": "LOCAL-ORDER",
+            "amount": 199,
+            "user_id": 1,
+            "status": "review",
+            "chat_id": None,
+            "message_id": None,
+        }
+        result = PaymentStatusResult(outcome="paid", raw_status_text="success")
+
+        with patch("services.payment_monitor.orders") as mock_orders:
+            mock_orders.mark_as_review = AsyncMock()
+            mock_orders.schedule_review_recheck = AsyncMock()
+
+            accepted = await monitor._validate_and_claim(order, result)
+
+        self.assertFalse(accepted)
+        mock_orders.mark_as_review.assert_not_awaited()
+        mock_orders.schedule_review_recheck.assert_awaited_once()
+
+    async def test_fulfillment_failure_does_not_send_activated_message(self) -> None:
+        """If fulfill_paid_order returns False, the buyer must NOT see the
+        activated/verified message -- the order stays recoverable for retry."""
+        monitor, _, _ = _make_monitor()
+        monitor._edit_or_send = AsyncMock()
+
+        order = {
+            "_id": "oid7",
+            "order_id": "LOCAL-ORDER",
+            "amount": 199,
+            "user_id": 1,
+            "status": "pending",
+            "product_name": "Product",
+            "plan_name": "Plan",
+            "is_lifetime": False,
+            "duration_days": 30,
+            "chat_id": None,
+            "message_id": None,
+        }
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="LOCAL-ORDER",
+            provider_amount=Decimal("199"),
+            payment_reference="TXN-1",
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.fulfill_paid_order", new_callable=AsyncMock, return_value=False):
+            mock_orders.is_payment_reference_used = AsyncMock(return_value=False)
+            mock_orders.claim_as_paid = AsyncMock(return_value=order)
+
+            accepted = await monitor._validate_and_claim(order, result)
+
+        # The claim itself succeeded (payment was verified); only the
+        # notification is withheld until fulfillment actually succeeds.
+        self.assertTrue(accepted)
+        monitor._edit_or_send.assert_not_awaited()
+
+    async def test_fulfillment_success_sends_activated_message(self) -> None:
+        monitor, _, _ = _make_monitor()
+        monitor._edit_or_send = AsyncMock()
+
+        order = {
+            "_id": "oid8",
+            "order_id": "LOCAL-ORDER",
+            "amount": 199,
+            "user_id": 1,
+            "status": "pending",
+            "product_name": "Product",
+            "plan_name": "Plan",
+            "is_lifetime": False,
+            "duration_days": 30,
+            "chat_id": None,
+            "message_id": None,
+        }
+        result = PaymentStatusResult(
+            outcome="paid",
+            provider_order_id="LOCAL-ORDER",
+            provider_amount=Decimal("199"),
+            payment_reference="TXN-1",
+        )
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.fulfill_paid_order", new_callable=AsyncMock, return_value=True):
+            mock_orders.is_payment_reference_used = AsyncMock(return_value=False)
+            mock_orders.claim_as_paid = AsyncMock(return_value=order)
+
+            accepted = await monitor._validate_and_claim(order, result)
+
+        self.assertTrue(accepted)
+        monitor._edit_or_send.assert_awaited_once()
+
+
+class UnfulfilledOrderRetryTests(unittest.IsolatedAsyncioTestCase):
+    """The background monitor must retry fulfillment for orders stuck at
+    status=paid, fulfilled=False -- not just once at startup."""
+
+    async def test_retry_fulfills_and_sends_message_on_success(self) -> None:
+        monitor, _, _ = _make_monitor()
+        monitor._edit_or_send = AsyncMock()
+
+        stuck_order = {
+            "_id": "oid9",
+            "order_id": "STUCK-1",
+            "user_id": 1,
+            "product_name": "Product",
+            "plan_name": "Plan",
+            "is_lifetime": False,
+            "duration_days": 30,
+            "chat_id": None,
+            "message_id": None,
+        }
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.fulfill_paid_order", new_callable=AsyncMock, return_value=True):
+            mock_orders.list_unfulfilled_paid_orders = AsyncMock(return_value=[stuck_order])
+
+            await monitor._retry_unfulfilled_orders()
+
+        monitor._edit_or_send.assert_awaited_once()
+
+    async def test_retry_does_not_notify_when_still_unfulfilled(self) -> None:
+        monitor, _, _ = _make_monitor()
+        monitor._edit_or_send = AsyncMock()
+
+        stuck_order = {
+            "_id": "oid10",
+            "order_id": "STUCK-2",
+            "user_id": 1,
+            "chat_id": None,
+            "message_id": None,
+        }
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.fulfill_paid_order", new_callable=AsyncMock, return_value=False):
+            mock_orders.list_unfulfilled_paid_orders = AsyncMock(return_value=[stuck_order])
+
+            await monitor._retry_unfulfilled_orders()
+
+        monitor._edit_or_send.assert_not_awaited()
+
+    async def test_one_bad_order_does_not_block_retry_of_others(self) -> None:
+        monitor, _, _ = _make_monitor()
+        monitor._edit_or_send = AsyncMock()
+
+        bad_order = {"_id": "bad", "order_id": "BAD", "user_id": 1, "chat_id": None, "message_id": None}
+        good_order = {
+            "_id": "good",
+            "order_id": "GOOD",
+            "user_id": 2,
+            "product_name": "Product",
+            "plan_name": "Plan",
+            "is_lifetime": False,
+            "duration_days": 30,
+            "chat_id": None,
+            "message_id": None,
+        }
+
+        async def _fake_fulfill(client, order):
+            if order["order_id"] == "BAD":
+                raise RuntimeError("simulated crash")
+            return True
+
+        with patch("services.payment_monitor.orders") as mock_orders, \
+             patch("services.payment_monitor.fulfill_paid_order", side_effect=_fake_fulfill):
+            mock_orders.list_unfulfilled_paid_orders = AsyncMock(return_value=[bad_order, good_order])
+
+            await monitor._retry_unfulfilled_orders()  # must not raise
+
+        monitor._edit_or_send.assert_awaited_once()
 
 
 class PerOrderIsolationTests(unittest.IsolatedAsyncioTestCase):
@@ -610,6 +844,7 @@ class PerOrderIsolationTests(unittest.IsolatedAsyncioTestCase):
             mock_orders.list_expired_pending_orders = AsyncMock(return_value=[])
             mock_orders.list_due_pending_orders = AsyncMock(return_value=[bad_order, good_order])
             mock_orders.list_due_review_orders = AsyncMock(return_value=[])
+            mock_orders.list_unfulfilled_paid_orders = AsyncMock(return_value=[])
 
             await monitor._run_once()
 
@@ -655,6 +890,7 @@ class PerOrderIsolationTests(unittest.IsolatedAsyncioTestCase):
             mock_orders.list_expired_pending_orders = AsyncMock(return_value=[])
             mock_orders.list_due_pending_orders = AsyncMock(return_value=[pending_order])
             mock_orders.list_due_review_orders = AsyncMock(return_value=[bad_review, good_review])
+            mock_orders.list_unfulfilled_paid_orders = AsyncMock(return_value=[])
 
             await monitor._run_once()
 

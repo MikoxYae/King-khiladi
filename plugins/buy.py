@@ -49,7 +49,6 @@ raises on datetime arithmetic.
 
 import logging
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from typing import Optional
 
 from pyrogram import Client, filters
@@ -60,6 +59,7 @@ import config
 from database import catalog, orders, settings
 from database.admins import is_owner
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, safe_answer_callback
+from services.payment_verification import evaluate_payment_evidence
 from services.premium_service import fulfill_paid_order
 from services.qr_service import make_qr
 from utils import html_to_plain_text, is_maintenance_blocked, safe_text
@@ -77,6 +77,8 @@ ORDER_EXPIRED_ALERT_TEXT = "ᴛʜɪs ᴏʀᴅᴇʀ ʜᴀs ᴇxᴘɪʀᴇᴅ. ᴘ
 CHECK_RATE_LIMITED_ALERT_TEXT = "ᴘʟᴇᴀsᴇ ᴡᴀɪᴛ ᴀ ᴍᴏᴍᴇɴᴛ ʙᴇғᴏʀᴇ ᴄʜᴇᴄᴋɪɴɢ ᴀɢᴀɪɴ."
 ORDER_FAILED_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ᴡᴀs ɴᴏᴛ ᴄᴏᴍᴘʟᴇᴛᴇᴅ. ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ."
 ORDER_UNDER_REVIEW_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ɴᴏᴛ ᴅᴇᴛᴇᴄᴛᴇᴅ ʏᴇᴛ. ᴏᴜʀ ᴛᴇᴀᴍ ɪs ʀᴇᴠɪᴇᴡɪɴɢ ʏᴏᴜʀ ᴏʀᴅᴇʀ."
+ORDER_DISCREPANCY_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ᴅɪsᴄʀᴇᴘᴀɴᴄʏ ᴅᴇᴛᴇᴄᴛᴇᴅ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ."
+ORDER_AMOUNT_MISMATCH_ALERT_TEXT = "ᴘᴀɪᴅ ᴀᴍᴏᴜɴᴛ ᴅᴏᴇs ɴᴏᴛ ᴍᴀᴛᴄʜ ᴏʀᴅᴇʀ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ."
 
 
 # Small tolerance for clock skew between this process and whatever wrote
@@ -408,34 +410,34 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
             await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
         return
 
-    # Provider says paid -- run the same validation pipeline as the monitor.
+    # Provider says paid -- run the exact same evidence check used by the
+    # background monitor (services.payment_verification.evaluate_payment_evidence).
+    # A bare recognized status with no order ID, amount, or reference is never
+    # sufficient evidence on its own -- see that module for the full rationale.
+    evidence = evaluate_payment_evidence(order, result)
 
-    # 1. Provider order ID cross-check.
-    if (
-        result.provider_order_id is not None
-        and result.provider_order_id != order["order_id"]
-    ):
+    if evidence.code == "order_mismatch":
         await orders.mark_as_order_mismatch(order["_id"])
-        await safe_answer_callback(
-            callback_query,
-            "ᴘᴀʏᴍᴇɴᴛ ᴅɪsᴄʀᴇᴘᴀɴᴄʏ ᴅᴇᴛᴇᴄᴛᴇᴅ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.",
-            show_alert=True,
-        )
+        await safe_answer_callback(callback_query, ORDER_DISCREPANCY_ALERT_TEXT, show_alert=True)
         return
 
-    # 2. Amount cross-check.
-    if result.provider_amount is not None:
-        expected = Decimal(str(order["amount"])).normalize()
-        if result.provider_amount.normalize() != expected:
-            await orders.mark_as_amount_mismatch(order["_id"])
-            await safe_answer_callback(
-                callback_query,
-                "ᴘᴀɪᴅ ᴀᴍᴏᴜɴᴛ ᴅᴏᴇs ɴᴏᴛ ᴍᴀᴛᴄʜ ᴏʀᴅᴇʀ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.",
-                show_alert=True,
-            )
-            return
+    if evidence.code == "amount_mismatch":
+        await orders.mark_as_amount_mismatch(order["_id"])
+        await safe_answer_callback(callback_query, ORDER_AMOUNT_MISMATCH_ALERT_TEXT, show_alert=True)
+        return
 
-    # 3. Payment reference reuse.
+    if evidence.code in ("missing_order_id", "missing_amount", "missing_reference"):
+        # Insufficient evidence -- never activate on this alone. Move to
+        # review (identical policy to the background monitor) so staff can
+        # confirm manually; the buyer just sees "not detected yet".
+        if status != "review":
+            await orders.mark_as_review(
+                order["_id"], reason=f"insufficient_payment_evidence:{evidence.code}"
+            )
+        await safe_answer_callback(callback_query, ORDER_UNDER_REVIEW_ALERT_TEXT, show_alert=True)
+        return
+
+    # evidence.ok is True from here on -- reference is present; check reuse.
     if await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
         await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
         return
@@ -451,7 +453,19 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
         await safe_answer_callback(callback_query, ORDER_ALREADY_PAID_ALERT_TEXT, show_alert=True)
         return
 
-    await fulfill_paid_order(client, claimed)
+    # The boolean result MUST be checked: a False/exception result means the
+    # order is claimed (status=paid) but NOT fulfilled. The background
+    # monitor's per-tick retry (``_retry_unfulfilled_orders``) will pick this
+    # order up automatically and send the single "activated" notification
+    # once fulfillment actually succeeds -- this callback never claims
+    # activation itself when fulfillment fails.
+    fulfilled = await fulfill_paid_order(client, claimed)
+    if not fulfilled:
+        log.error(
+            "Manual check: order %s claimed as paid but membership fulfillment "
+            "failed; will retry automatically via the background monitor.",
+            claimed["order_id"],
+        )
 
 
 @Client.on_callback_query(filters.regex("^buy:support$"))

@@ -42,7 +42,6 @@ Key design guarantees
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from typing import Any, Optional
 
 from pyrogram import Client
@@ -51,6 +50,7 @@ from pyrogram.errors import MessageNotModified, RPCError
 import config
 from database import orders, settings
 from services.payment_api import PaymentApiClient, PaymentStatusResult
+from services.payment_verification import evaluate_payment_evidence
 from services.premium_service import fulfill_paid_order
 from utils import safe_text
 
@@ -118,6 +118,11 @@ class PaymentMonitor:
         # may need to be moved to "review" state when the provider is unconfigured.
         await self._expire_stale_orders(api_key=api_key, merchant=merchant)
 
+        # Retry fulfillment for orders stuck at status=paid, fulfilled=False.
+        # Independent of api_key: this never talks to the payment provider,
+        # only retries the local membership-activation step.
+        await self._retry_unfulfilled_orders()
+
         if not api_key:
             # Payments are disabled/unconfigured -- leave pending orders alone
             # (they will still expire on their own TTL via the expiry handler).
@@ -172,6 +177,47 @@ class PaymentMonitor:
         for result in results:
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 log.error("Unhandled exception from monitor gather: %s", result)
+
+    # ------------------------------------------------------------------
+    # Unfulfilled-order retry (fulfillment failure recovery)
+    # ------------------------------------------------------------------
+
+    async def _retry_unfulfilled_orders(self) -> None:
+        """Retry membership activation for orders stuck at status=paid,
+        fulfilled=False -- i.e. the payment was verified and claimed, but a
+        prior ``fulfill_paid_order`` call returned False or raised (e.g. a
+        transient membership/DB error, or the process crashed in between).
+
+        Runs on every tick (not just at bot startup) so these orders recover
+        automatically without requiring a restart. Idempotent and safe: each
+        order is retried a bounded number of times per tick (limit=50),
+        ``fulfill_paid_order`` itself is idempotent via ``applied_order_ids``,
+        and the buyer sees exactly one "activated" message -- sent here, the
+        first time fulfillment actually succeeds.
+        """
+        stuck_orders = await orders.list_unfulfilled_paid_orders(limit=50)
+        for order in stuck_orders:
+            try:
+                fulfilled = await fulfill_paid_order(self._client, order)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - one bad order must not block the rest
+                log.exception(
+                    "Unexpected error retrying fulfillment for order %s.",
+                    order.get("order_id"),
+                )
+                continue
+            if fulfilled:
+                log.info(
+                    "Payment monitor: order %s fulfilled on retry.", order.get("order_id")
+                )
+                await self._send_activated_message(order)
+            else:
+                log.warning(
+                    "Payment monitor: order %s still unfulfilled after retry; "
+                    "will retry again next tick.",
+                    order.get("order_id"),
+                )
 
     # ------------------------------------------------------------------
     # Expiry handling
@@ -360,31 +406,34 @@ class PaymentMonitor:
     ) -> bool:
         """Run all payment-safety checks, then atomically claim the order.
 
-        Checks (in order):
-          1. Provider order ID (when present) must match our local order ID.
-          2. Provider amount (when present) must match the order amount exactly.
-          3. Payment reference must not have been used by another order.
+        Checks (in order, via ``services.payment_verification.evaluate_payment_evidence``
+        -- the exact same function used by the manual "Check Payment" callback):
+          1. Provider order ID must be PRESENT and match our local order ID.
+          2. Provider amount must be PRESENT and match the order amount exactly.
+          3. Payment reference must be PRESENT, then checked for reuse.
 
-        Any failed check moves the order to a terminal error state and stops
-        polling. Returns True if payment was accepted and processed.
+        A bare recognized status (e.g. "success") with no order ID, amount, or
+        reference is insufficient evidence and is never enough on its own --
+        it moves the order to "review" rather than activating anything.
+        An explicit mismatch (wrong order ID or wrong amount) moves the order
+        to a terminal error state and stops polling.
+        Returns True only when the order was actually claimed as paid
+        (fulfillment success/failure is handled separately -- see below).
 
         Single notification policy
         --------------------------
         After membership activation the QR-code message is edited once with the
         final "activated" status. A new DM is sent only if the edit fails or
         no message reference is stored. ``fulfill_paid_order`` does NOT send a
-        separate notification.
+        separate notification. If fulfillment FAILS, no "activated" message is
+        ever sent -- the order stays at status=paid, fulfilled=False and is
+        retried automatically on the next monitor tick (see
+        ``_retry_unfulfilled_orders``), which sends the success message once
+        fulfillment eventually succeeds.
         """
-        # 1. Provider order ID cross-check.
-        if (
-            result.provider_order_id is not None
-            and result.provider_order_id != order["order_id"]
-        ):
-            log.error(
-                "Provider order ID %r does not match local order ID %r; refusing to activate.",
-                result.provider_order_id,
-                order["order_id"],
-            )
+        evidence = evaluate_payment_evidence(order, result)
+
+        if evidence.code == "order_mismatch":
             moved = await orders.mark_as_order_mismatch(order["_id"])
             if moved:
                 await self._edit_or_send(
@@ -395,27 +444,22 @@ class PaymentMonitor:
                 )
             return False
 
-        # 2. Amount cross-check (Decimal comparison with normalization).
-        if result.provider_amount is not None:
-            expected = Decimal(str(order["amount"])).normalize()
-            if result.provider_amount.normalize() != expected:
-                log.error(
-                    "Provider amount %s does not match order amount %s for %s; refusing to activate.",
-                    result.provider_amount,
-                    order["amount"],
-                    order["order_id"],
+        if evidence.code == "amount_mismatch":
+            moved = await orders.mark_as_amount_mismatch(order["_id"])
+            if moved:
+                await self._edit_or_send(
+                    order,
+                    "<b>ᴘᴀʏᴍᴇɴᴛ ᴀᴍᴏᴜɴᴛ ᴍɪsᴍᴀᴛᴄʜ</b>\n\n"
+                    f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                    "<b>ᴛʜᴇ ᴘᴀɪᴅ ᴀᴍᴏᴜɴᴛ ᴅɪᴅ ɴᴏᴛ ᴍᴀᴛᴄʜ ᴛʜᴇ ᴏʀᴅᴇʀ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.</b>",
                 )
-                moved = await orders.mark_as_amount_mismatch(order["_id"])
-                if moved:
-                    await self._edit_or_send(
-                        order,
-                        "<b>ᴘᴀʏᴍᴇɴᴛ ᴀᴍᴏᴜɴᴛ ᴍɪsᴍᴀᴛᴄʜ</b>\n\n"
-                        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
-                        "<b>ᴛʜᴇ ᴘᴀɪᴅ ᴀᴍᴏᴜɴᴛ ᴅɪᴅ ɴᴏᴛ ᴍᴀᴛᴄʜ ᴛʜᴇ ᴏʀᴅᴇʀ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.</b>",
-                    )
-                return False
+            return False
 
-        # 3. Payment reference uniqueness check.
+        if evidence.code in ("missing_order_id", "missing_amount", "missing_reference"):
+            await self._handle_insufficient_evidence(order, evidence.code)
+            return False
+
+        # evidence.ok is True from here on -- reference is present; check reuse.
         if await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
             log.error(
                 "Payment reference reuse detected for order %s; refusing to activate.",
@@ -440,10 +484,58 @@ class PaymentMonitor:
             return True
 
         # Activate the membership (idempotent -- safe to replay on crash recovery).
-        await fulfill_paid_order(self._client, claimed)
+        # The boolean result MUST be checked: a False/exception result means
+        # the order is claimed (status=paid) but NOT fulfilled, and must NOT
+        # be reported to the buyer as verified/activated.
+        fulfilled = await fulfill_paid_order(self._client, claimed)
+        if fulfilled:
+            await self._send_activated_message(claimed)
+        else:
+            log.error(
+                "Order %s was claimed as paid but membership fulfillment failed; "
+                "leaving it recoverable (status=paid, fulfilled=False) for automatic retry.",
+                claimed["order_id"],
+            )
+        return True
 
-        # Single success notification: edit the QR-code message with the final
-        # "activated" status. Falls back to one new DM only if the edit fails.
+    async def _handle_insufficient_evidence(self, order: dict[str, Any], reason: str) -> None:
+        """A provider response reported a recognized "paid" status but is
+        missing required order-ID, amount, or reference evidence.
+
+        This is NOT treated as proof of payment on its own. The order is
+        moved to "review" (or, if already in review, simply rescheduled) so
+        staff can confirm manually -- it is never silently dropped and never
+        activates premium on incomplete evidence.
+        """
+        log.warning(
+            "Order %s: provider reported a paid status but required evidence "
+            "(%s) is missing; treating as insufficient, not paid.",
+            order.get("order_id"),
+            reason,
+        )
+        if order.get("status") == "review":
+            next_check_at = datetime.now(timezone.utc) + timedelta(
+                seconds=config.PAYMENT_FAILURE_RETRY_SECONDS
+            )
+            await orders.schedule_review_recheck(order["_id"], next_check_at=next_check_at)
+            return
+
+        moved = await orders.mark_as_review(
+            order["_id"], reason=f"insufficient_payment_evidence:{reason}"
+        )
+        if moved:
+            await self._edit_or_send(
+                order,
+                "<b>ᴘᴀʏᴍᴇɴᴛ ᴜɴᴅᴇʀ ʀᴇᴠɪᴇᴡ</b>\n\n"
+                f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                "<b>ᴡᴇ ᴄᴏᴜʟᴅ ɴᴏᴛ ᴄᴏɴғɪʀᴍ ᴀʟʟ ᴘᴀʏᴍᴇɴᴛ ᴅᴇᴛᴀɪʟs. "
+                "ᴏᴜʀ ᴛᴇᴀᴍ ᴡɪʟʟ ᴄʜᴇᴄᴋ ᴀɴᴅ ᴀᴄᴛɪᴠᴀᴛᴇ ɪᴛ ᴍᴀɴᴜᴀʟʟʏ.</b>",
+            )
+
+    async def _send_activated_message(self, claimed: dict[str, Any]) -> None:
+        """Single success notification, sent only after fulfillment actually
+        succeeds. Shared by the initial claim path and the unfulfilled-order
+        retry path so the buyer sees exactly one activation message either way."""
         duration_text = (
             "ʟɪғᴇᴛɪᴍᴇ"
             if claimed.get("is_lifetime")
@@ -458,7 +550,6 @@ class PaymentMonitor:
             f"<b>ᴅᴜʀᴀᴛɪᴏɴ: {duration_text}</b>\n\n"
             "<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ʜᴀs ʙᴇᴇɴ ᴀᴄᴛɪᴠᴀᴛᴇᴅ.</b>",
         )
-        return True
 
     # ------------------------------------------------------------------
     # Helpers
