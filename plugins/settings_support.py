@@ -6,6 +6,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 from database.sessions import clear_session, start_session
 from database.settings import build_support_url, clear_support, get_settings, update_settings
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, require_staff_callback, safe_answer_callback
+from plugins._settings_flow import delete_user_input, edit_session_menu
 from utils import parse_positive_user_id, safe_text
 
 
@@ -19,7 +20,7 @@ def get_support_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-async def _build_caption() -> str:
+async def build_support_caption() -> str:
     current_settings = await get_settings()
     support_user_id = current_settings.get("support_user_id")
     if not support_user_id:
@@ -39,7 +40,7 @@ async def settings_support_callback(client: Client, callback_query: CallbackQuer
         return
 
     await safe_answer_callback(callback_query)
-    await edit_menu_message(message, caption_or_text=await _build_caption(), keyboard=get_support_keyboard())
+    await edit_menu_message(message, caption_or_text=await build_support_caption(), keyboard=get_support_keyboard())
 
 
 @Client.on_callback_query(filters.regex("^settings:support:set$"))
@@ -51,12 +52,21 @@ async def settings_support_set_callback(client: Client, callback_query: Callback
         await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
         return
 
-    await start_session(callback_query.from_user.id, flow="set_support_id", step="awaiting_user_id")
+    await start_session(
+        callback_query.from_user.id,
+        flow="set_support_id",
+        step="awaiting_user_id",
+        menu_chat_id=message.chat.id,
+        menu_message_id=message.id,
+        return_view="support_home",
+    )
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
         caption_or_text="<b>sᴇᴛ sᴜᴘᴘᴏʀᴛ ɪᴅ</b>\n\n<b>sᴇɴᴅ ᴛʜᴇ ᴛᴇʟᴇɢʀᴀᴍ ᴜsᴇʀ ɪᴅ ᴛᴏ ᴜsᴇ ғᴏʀ sᴜᴘᴘᴏʀᴛ, ᴏʀ /cancel.</b>",
-        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:support")]]),
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+        ),
     )
 
 
@@ -71,29 +81,42 @@ async def settings_support_clear_callback(client: Client, callback_query: Callba
 
     await clear_support(updated_by=callback_query.from_user.id)
     await safe_answer_callback(callback_query, "sᴜᴘᴘᴏʀᴛ ᴄʟᴇᴀʀᴇᴅ.", show_alert=True)
-    await edit_menu_message(message, caption_or_text=await _build_caption(), keyboard=get_support_keyboard())
+    await edit_menu_message(message, caption_or_text=await build_support_caption(), keyboard=get_support_keyboard())
 
 
 async def handle_set_support_id_input(client: Client, message: Message, session: dict) -> None:
     """Step handler dispatched from plugins/settings_input.py."""
-    user_id = parse_positive_user_id(message.text or "")
-    if user_id is None:
-        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍᴇʀɪᴄ ᴜsᴇʀ ɪᴅ, ᴏʀ /cancel.</b>")
+    user_id_val = parse_positive_user_id(message.text or "")
+    await delete_user_input(message)
+
+    if user_id_val is None:
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>sᴇᴛ sᴜᴘᴘᴏʀᴛ ɪᴅ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ɪᴅ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍᴇʀɪᴄ ᴜsᴇʀ ɪᴅ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     username = None
     try:
-        target_chat = await client.get_chat(user_id)
+        target_chat = await client.get_chat(user_id_val)
         username = target_chat.username
     except Exception:  # noqa: BLE001 - the numeric ID alone is still usable without a username
         username = None
 
     await update_settings(
-        {"support_user_id": user_id, "support_username": username, "support_name": None},
+        {"support_user_id": user_id_val, "support_username": username, "support_name": None},
         updated_by=message.from_user.id,
     )
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        f"<b>sᴜᴘᴘᴏʀᴛ ᴜᴘᴅᴀᴛᴇᴅ: {user_id}</b>",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:support")]]),
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=await build_support_caption(),
+        keyboard=get_support_keyboard(),
+        fallback_user_id=message.from_user.id,
     )
