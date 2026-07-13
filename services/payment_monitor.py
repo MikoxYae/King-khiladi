@@ -111,11 +111,14 @@ class PaymentMonitor:
         if not api_key:
             # Payments are disabled/unconfigured -- leave pending orders alone
             # (they will still expire on their own TTL via the expiry handler).
+            log.debug("Payment monitor: api_key not configured, skipping order checks.")
             return
 
         due_orders = await orders.list_due_pending_orders(limit=200)
         if not due_orders:
             return
+
+        log.info("Payment monitor: checking %d due order(s).", len(due_orders))
 
         semaphore = asyncio.Semaphore(config.PAYMENT_MAX_CONCURRENCY)
 
@@ -203,6 +206,14 @@ class PaymentMonitor:
 
     async def _check_one_order(self, order: dict[str, Any], *, api_key: str) -> None:
         result = await self._api_client.check_status(order["order_id"], api_key=api_key)
+
+        log.info(
+            "Payment monitor: order %s → outcome=%r status=%r error=%r.",
+            order["order_id"],
+            result.outcome,
+            result.raw_status_text,
+            result.error_type,
+        )
 
         if result.outcome == "paid":
             await self._validate_and_claim(order, result)
