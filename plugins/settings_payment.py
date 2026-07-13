@@ -7,6 +7,7 @@ from database.catalog import count_enabled_plans, count_enabled_products
 from database.sessions import clear_session, start_session
 from database.settings import get_settings, is_payment_configured, update_settings
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, require_staff_callback, safe_answer_callback
+from plugins._settings_flow import delete_user_input, edit_session_menu
 from utils import clean_display_text, mask_secret, mask_upi_id, safe_text
 
 _MAX_UPI_ID_LENGTH = 64
@@ -27,7 +28,7 @@ def get_payment_keyboard(*, payments_enabled: bool) -> InlineKeyboardMarkup:
     )
 
 
-async def _build_caption() -> tuple[str, bool]:
+async def build_payment_caption() -> tuple[str, bool]:
     current_settings = await get_settings()
     configured = is_payment_configured(current_settings)
     payments_enabled = bool(current_settings.get("payments_enabled"))
@@ -56,7 +57,7 @@ async def settings_payment_callback(client: Client, callback_query: CallbackQuer
         return
 
     await safe_answer_callback(callback_query)
-    caption, payments_enabled = await _build_caption()
+    caption, payments_enabled = await build_payment_caption()
     await edit_menu_message(message, caption_or_text=caption, keyboard=get_payment_keyboard(payments_enabled=payments_enabled))
 
 
@@ -66,12 +67,21 @@ async def _start_input_flow(callback_query: CallbackQuery, *, flow: str, prompt:
         await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
         return
 
-    await start_session(callback_query.from_user.id, flow=flow, step="awaiting_value")
+    await start_session(
+        callback_query.from_user.id,
+        flow=flow,
+        step="awaiting_value",
+        menu_chat_id=message.chat.id,
+        menu_message_id=message.id,
+        return_view="payment_home",
+    )
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
         caption_or_text=prompt,
-        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:payment")]]),
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+        ),
     )
 
 
@@ -134,56 +144,93 @@ async def settings_payment_toggle_callback(client: Client, callback_query: Callb
 
     await update_settings({"payments_enabled": not payments_enabled}, updated_by=callback_query.from_user.id)
     await safe_answer_callback(callback_query)
-    caption, new_state = await _build_caption()
+    caption, new_state = await build_payment_caption()
     await edit_menu_message(message, caption_or_text=caption, keyboard=get_payment_keyboard(payments_enabled=new_state))
 
 
 async def handle_set_upi_id_input(client: Client, message: Message, session: dict) -> None:
     value = clean_display_text(message.text, max_length=_MAX_UPI_ID_LENGTH)
+    await delete_user_input(message)
+
     if value is None or "@" not in value:
-        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴜᴘɪ ɪᴅ (ᴇ.ɢ. ɴᴀᴍᴇ@ʙᴀɴᴋ), ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>sᴇᴛ ᴜᴘɪ ɪᴅ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ᴜᴘɪ ɪᴅ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴜᴘɪ ɪᴅ (ᴇ.ɢ. ɴᴀᴍᴇ@ʙᴀɴᴋ), ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     await update_settings({"upi_id": value}, updated_by=message.from_user.id)
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        "<b>ᴜᴘɪ ɪᴅ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:payment")]]),
+    caption, payments_enabled = await build_payment_caption()
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=caption,
+        keyboard=get_payment_keyboard(payments_enabled=payments_enabled),
+        fallback_user_id=message.from_user.id,
     )
 
 
 async def handle_set_payee_name_input(client: Client, message: Message, session: dict) -> None:
     value = clean_display_text(message.text, max_length=_MAX_PAYEE_NAME_LENGTH)
+    await delete_user_input(message)
+
     if value is None:
-        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>sᴇᴛ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ɴᴀᴍᴇ. sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     await update_settings({"payee_name": value}, updated_by=message.from_user.id)
     await clear_session(message.from_user.id)
-    await message.reply_text(
-        "<b>ᴘᴀʏᴇᴇ ɴᴀᴍᴇ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:payment")]]),
+    caption, payments_enabled = await build_payment_caption()
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=caption,
+        keyboard=get_payment_keyboard(payments_enabled=payments_enabled),
+        fallback_user_id=message.from_user.id,
     )
 
 
 async def handle_set_api_key_input(client: Client, message: Message, session: dict) -> None:
     value = clean_display_text(message.text, max_length=_MAX_API_KEY_LENGTH)
+
+    # Delete the raw API key message first (mandatory best-effort, before any other action).
+    await delete_user_input(message)
+
     if value is None:
-        await message.reply_text("<b>ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ᴀᴘɪ ᴋᴇʏ, ᴏʀ /cancel.</b>")
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text="<b>sᴇᴛ ᴀᴘɪ ᴋᴇʏ</b>\n\n<b>ɪɴᴠᴀʟɪᴅ ᴋᴇʏ. sᴇɴᴅ ᴛʜᴇ ᴘᴀʏᴍᴇɴᴛ ᴀᴘɪ ᴋᴇʏ, ᴏʀ /cancel.</b>",
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
         return
 
     await update_settings({"payment_api_key": value}, updated_by=message.from_user.id)
     await clear_session(message.from_user.id)
 
-    # Best-effort: delete the message containing the raw API key so it does
-    # not linger in the chat history longer than necessary.
-    try:
-        await message.delete()
-    except Exception:  # noqa: BLE001 - deletion is a courtesy, never required
-        pass
-
-    await client.send_message(
-        message.from_user.id,
-        "<b>ᴀᴘɪ ᴋᴇʏ ᴜᴘᴅᴀᴛᴇᴅ.</b>",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:payment")]]),
+    # Show only masked status -- never repeat the raw key.
+    caption, payments_enabled = await build_payment_caption()
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=caption,
+        keyboard=get_payment_keyboard(payments_enabled=payments_enabled),
+        fallback_user_id=message.from_user.id,
     )
