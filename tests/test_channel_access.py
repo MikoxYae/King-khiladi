@@ -1437,5 +1437,168 @@ class TestChannelSettingsFlow(unittest.IsolatedAsyncioTestCase):
         message.reply_text.assert_not_awaited()
 
 
+# ===========================================================================
+# Part 02: access delivery audit  (Tests 58–63)
+# ===========================================================================
+
+class TestDeliveryAudit(unittest.IsolatedAsyncioTestCase):
+    """Part 02: snapshot, invite-link expiry, support button, idempotency."""
+
+    async def asyncSetUp(self) -> None:
+        self._fixture = _DbFixture()
+        self._fixture.install()
+        self.db = self._fixture
+
+    async def asyncTearDown(self) -> None:
+        self._fixture.restore()
+
+    def _sent_msg(self, user_id: int = 111, msg_id: int = 42) -> MagicMock:
+        m = MagicMock(); m.chat.id = user_id; m.id = msg_id
+        return m
+
+    async def test_58_support_button_shown_when_support_url_configured(self) -> None:
+        """Test 58: delivery message includes Support button when configured."""
+        from services.channel_service import deliver_channel_access
+        membership = _make_membership(user_id=111)
+        client = _make_fake_client()
+        client.create_chat_invite_link = AsyncMock(return_value=_make_invite_link_obj())
+        mock_send = AsyncMock(return_value=self._sent_msg())
+        client.send_message = mock_send
+        settings_doc = {"support_user_id": 9999, "support_username": "helpdesk"}
+        await deliver_channel_access(
+            client, membership=membership, product_name="P", plan_name="M",
+            channel_data=_make_channel_data(), settings_doc=settings_doc,
+        )
+        _, kwargs = mock_send.call_args
+        markup = kwargs.get("reply_markup")
+        self.assertIsNotNone(markup)
+        all_buttons = [btn for row in markup.inline_keyboard for btn in row]
+        support_btns = [b for b in all_buttons if "helpdesk" in (b.url or "")]
+        self.assertTrue(len(support_btns) > 0, "Support button not found in markup")
+
+    async def test_59_support_button_hidden_when_no_support_url(self) -> None:
+        """Test 59: delivery message has only two buttons when support is not configured."""
+        from services.channel_service import deliver_channel_access
+        membership = _make_membership(user_id=111)
+        client = _make_fake_client()
+        client.create_chat_invite_link = AsyncMock(return_value=_make_invite_link_obj())
+        mock_send = AsyncMock(return_value=self._sent_msg())
+        client.send_message = mock_send
+        await deliver_channel_access(
+            client, membership=membership, product_name="P", plan_name="M",
+            channel_data=_make_channel_data(), settings_doc={},
+        )
+        _, kwargs = mock_send.call_args
+        markup = kwargs.get("reply_markup")
+        self.assertIsNotNone(markup)
+        all_buttons = [btn for row in markup.inline_keyboard for btn in row]
+        self.assertEqual(
+            len(all_buttons), 2,
+            "Expected exactly join + approve buttons when support is not configured",
+        )
+
+    async def test_60_timed_invite_link_uses_membership_expiry(self) -> None:
+        """Test 60: timed membership → create_chat_invite_link called with expire_date."""
+        from services.channel_service import deliver_channel_access
+        expiry = _in(30 * 86400)
+        membership = _make_membership(user_id=111, expires_at=expiry, is_lifetime=False)
+        client = _make_fake_client()
+        mock_create = AsyncMock(return_value=_make_invite_link_obj())
+        client.create_chat_invite_link = mock_create
+        client.send_message = AsyncMock(return_value=self._sent_msg())
+        await deliver_channel_access(
+            client, membership=membership, product_name="P", plan_name="M",
+            channel_data=_make_channel_data(), settings_doc={},
+        )
+        _, kwargs = mock_create.call_args
+        self.assertEqual(
+            kwargs.get("expire_date"),
+            expiry,
+            "expire_date must match membership expiry for timed memberships",
+        )
+
+    async def test_61_lifetime_invite_link_has_no_expire_date(self) -> None:
+        """Test 61: lifetime membership → create_chat_invite_link called with expire_date=None."""
+        from services.channel_service import deliver_channel_access
+        membership = _make_membership(user_id=111, expires_at=None, is_lifetime=True)
+        client = _make_fake_client()
+        mock_create = AsyncMock(return_value=_make_invite_link_obj())
+        client.create_chat_invite_link = mock_create
+        client.send_message = AsyncMock(return_value=self._sent_msg())
+        await deliver_channel_access(
+            client, membership=membership, product_name="P", plan_name="M",
+            channel_data=_make_channel_data(), settings_doc={},
+        )
+        _, kwargs = mock_create.call_args
+        self.assertIsNone(
+            kwargs.get("expire_date"),
+            "expire_date must be None for lifetime memberships",
+        )
+
+    async def test_62_delivery_failure_does_not_undo_premium(self) -> None:
+        """Test 62: fulfill_paid_order returns True even when channel delivery fails."""
+        from services import premium_service
+        client = _make_fake_client()
+        order = {
+            "_id": ObjectId(), "order_id": "ORD-FAIL-1234-5678",
+            "user_id": 111, "product_id": ObjectId(), "product_code": "aabbcc",
+            "product_name": "TestPro", "plan_id": ObjectId(), "plan_code": "1m",
+            "plan_name": "1 Month", "duration_days": 30, "amount": "100",
+            "status": "paid", "is_lifetime": False,
+        }
+        with (
+            patch("services.premium_service.memberships.activate_or_extend", new=AsyncMock()),
+            patch(
+                "services.premium_service.orders.mark_fulfilled", new=AsyncMock()
+            ) as mock_fulfilled,
+            patch(
+                "services.premium_service._try_deliver_channel_access",
+                new=AsyncMock(side_effect=RuntimeError("delivery exploded")),
+            ),
+        ):
+            result = await premium_service.fulfill_paid_order(client, order)
+        self.assertTrue(result, "fulfill_paid_order must return True even when delivery fails")
+        mock_fulfilled.assert_awaited_once()
+
+    async def test_63_restart_resumes_delivery_from_saved_invite_link(self) -> None:
+        """Test 63: record with saved invite link but no message sent → only send, not create.
+
+        Simulates a process restart where the invite link was already created
+        and persisted in step 2, but the delivery message was never sent.
+        The resumed call must skip create_chat_invite_link and only send the
+        delivery message.
+        """
+        from services.channel_service import deliver_channel_access
+        membership = _make_membership(user_id=111)
+        # Pre-create the access record exactly as it would exist after step 2.
+        record = _make_access_record(
+            user_id=111,
+            membership_id=membership["_id"],
+            channel_id=-1001112223334,
+            invite_link="https://t.me/+restart",
+            access_message_sent=False,
+            access_message_chat_id=None,
+            access_message_id=None,
+            status="pending_delivery",
+        )
+        await self.db["channel_access"].insert_one(record)
+
+        client = _make_fake_client()
+        mock_create = AsyncMock(return_value=_make_invite_link_obj())
+        client.create_chat_invite_link = mock_create
+        mock_send = AsyncMock(return_value=self._sent_msg())
+        client.send_message = mock_send
+
+        await deliver_channel_access(
+            client, membership=membership, product_name="P", plan_name="M",
+            channel_data=_make_channel_data(-1001112223334), settings_doc={},
+        )
+
+        # Step 2 must be skipped — invite link already stored.
+        mock_create.assert_not_awaited()
+        # Step 3 must execute — delivery message must be sent.
+        mock_send.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()
