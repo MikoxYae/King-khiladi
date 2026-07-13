@@ -109,23 +109,51 @@ def _parse_amount(raw: Any) -> Optional[Decimal]:
         return None
 
 
+def _extract_search_dict(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return the best dict to search for status/amount/reference fields.
+
+    Many payment wrappers nest the actual Paytm/provider response under a
+    ``data`` key like ``{"success": true, "data": {"STATUS": "TXN_SUCCESS"}}``.
+    When a top-level ``data`` value is a non-empty dict we merge it with the
+    top-level so both the wrapper fields and the inner fields are checked.
+    """
+    inner = payload.get("data")
+    if isinstance(inner, dict) and inner:
+        merged = {**payload, **inner}
+        return merged
+    return payload
+
+
 def parse_status_response(payload: Any) -> PaymentStatusResult:
     """Pure function: turn a decoded JSON payload into a normalized,
     fail-closed :class:`PaymentStatusResult`.  Kept separate from the
     network call so it is directly unit-testable."""
     if not isinstance(payload, dict):
+        log.warning(
+            "Payment API: unexpected response type %s (expected dict). Keys: none.",
+            type(payload).__name__,
+        )
         return PaymentStatusResult(outcome="pending", error_type="unrecognized_response_shape")
 
-    status_text = _normalize_status_text(payload)
-    reference = _first_present(payload, _REFERENCE_FIELD_CANDIDATES)
-    amount_raw = _first_present(payload, _AMOUNT_FIELD_CANDIDATES)
-    provider_order_id = _first_present(payload, _ORDER_ID_FIELD_CANDIDATES)
+    # Unwrap nested ``data`` dicts produced by many API wrappers.
+    search = _extract_search_dict(payload)
+
+    status_text = _normalize_status_text(search)
+    reference = _first_present(search, _REFERENCE_FIELD_CANDIDATES)
+    amount_raw = _first_present(search, _AMOUNT_FIELD_CANDIDATES)
+    provider_order_id = _first_present(search, _ORDER_ID_FIELD_CANDIDATES)
 
     provider_amount = _parse_amount(amount_raw)
     reference_str = str(reference).strip() if reference is not None else None
     provider_order_id_str = str(provider_order_id).strip() if provider_order_id is not None else None
 
     if status_text in _SUCCESS_STATUS_VALUES:
+        log.info(
+            "Payment API: status=%r → PAID (ref=%s, amount=%s).",
+            status_text,
+            reference_str or "none",
+            provider_amount or "none",
+        )
         return PaymentStatusResult(
             outcome="paid",
             payment_reference=reference_str,
@@ -135,12 +163,41 @@ def parse_status_response(payload: Any) -> PaymentStatusResult:
         )
 
     if status_text in _FAILURE_STATUS_VALUES:
+        log.info("Payment API: status=%r → FAILED.", status_text)
         return PaymentStatusResult(outcome="failed", raw_status_text=status_text)
 
     if status_text in _PENDING_STATUS_VALUES:
         return PaymentStatusResult(outcome="pending", raw_status_text=status_text)
 
-    # Unrecognized or absent status text -- fail closed to "pending".
+    # --- Fallback: no recognized string status found ---
+    # Some APIs signal success only via a boolean ``success`` field.
+    # We accept this as "paid" when the field is explicitly True but log a
+    # warning so operators know the integration relies on an undocumented field.
+    top_level_success = payload.get("success")
+    if top_level_success is True:
+        log.warning(
+            "Payment API: no recognized string status field found; "
+            "falling back to boolean success=true. "
+            "Response keys: %s. "
+            "Add the correct status field name to _STATUS_FIELD_CANDIDATES.",
+            sorted(search.keys()),
+        )
+        return PaymentStatusResult(
+            outcome="paid",
+            payment_reference=reference_str,
+            provider_amount=provider_amount,
+            provider_order_id=provider_order_id_str,
+            raw_status_text="success_boolean",
+        )
+
+    # Unrecognized or absent status -- log so operators can diagnose.
+    log.warning(
+        "Payment API: ambiguous response — status_text=%r, response keys: %s. "
+        "Treating as pending. If this is a paid order, add the correct field "
+        "name/value to payment_api.py.",
+        status_text,
+        sorted(search.keys()),
+    )
     return PaymentStatusResult(
         outcome="pending",
         raw_status_text=status_text,
