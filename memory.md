@@ -295,6 +295,38 @@ Also run: `python3 -m compileall -q .` — PASS (whole tree). Full suite:
 live rendering of the two-column keyboard and Demo Manager screen inside an
 actual Telegram client was not visually verified.
 
+## 14 July 2026 — Final integration audit, docs, and release push
+
+Audited (no code changes needed -- no confirmed regressions found) the
+already-implemented Start Manager, per-product Demo Manager, and
+payment/access UX against the full behavior checklist: default-preserving
+`/start`, custom photo/file_id, photo removal, safe placeholder rendering,
+full button CRUD/reorder, all button target types, non-removable Settings
+button, dynamic back-navigation, safe omission of missing/disabled targets;
+per-product demo isolation, text/link demo types, full demo CRUD, two-column
+product controls, Start Manager demo targeting; payment order spacing,
+IST display with UTC storage, conditional Support button, single
+success-message policy (access-channel and no-access-channel paths),
+idempotent manual/monitor/restart/retry paths, repeat-purchase unban,
+join/expiry/lifetime behavior, and fail-closed payment verification.
+
+One security subagent finding was investigated and closed as a false
+positive: Telegram inline-button *labels* are plain text (never HTML-parsed
+by Telegram), so `safe_text()`/`escape()` is correctly applied everywhere
+dynamic values (product/plan names, `{first_name}`/`{bot_name}` placeholders)
+are embedded in actual HTML message/caption bodies -- there is no missing
+escaping in a real HTML render path.
+
+Verification performed: `python3 -m compileall -q .` (clean), `pytest -q`
+(145 passed), a static import of all 36 application modules with no network
+or MongoDB connection attempted (all succeeded), `git diff --check` (clean).
+
+Updated `README.md` to close the "README is behind current code" gap
+(brain.md §16): documented Start Manager, Product Demo Manager, IST
+display/UTC storage, the single success-message policy, previously
+undocumented modules/env vars, and the private-repo Replit clone/push
+procedure using only a `GITHUB_TOKEN` secret with a token-free `origin`.
+
 ## Remaining issues
 
 - CRITICAL (pre-existing, not touched): expiry sweep can starve

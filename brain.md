@@ -788,20 +788,16 @@ Files:
 
 If the bot loses channel permissions during approval/removal, records can become `permission_error`. The pending delivery retry query and expiry revocation query do not automatically recover this state after permissions are restored. A deliberate admin recovery flow may be needed.
 
-### MEDIUM — README is behind current code
+### RESOLVED — README was behind current code
 
-Current README omits or under-documents:
+> Fixed 14 July 2026 as part of the final integration/documentation audit.
 
-- `database/channel_access.py`
-- `services/channel_service.py`
-- `services/channel_sweep.py`
-- `plugins/channel_access.py`
-- per-product channel settings
-- `CHANNEL_ACCESS_SWEEP_SECONDS`
-- payment failure/review/recheck settings
-- `/recheckorder`
-
-Update README after functional changes, but do not use README as the sole architecture source today.
+README now documents the previously-missing modules and settings, plus
+Start Manager usage, the per-product Demo Manager, IST-display/UTC-storage
+behavior, the single success-message policy, and the private-repo Replit
+clone/push setup using only a `GITHUB_TOKEN` secret with a token-free
+`origin`. Still do not use README as the sole architecture source -- this
+file and `memory.md` remain the source of truth for invariants and gaps.
 
 ### OPERATIONAL — automated tests
 
