@@ -223,7 +223,8 @@ Do not open a new HTTP session inside each payment check.
 - `settings_channel.py` — per-product channel configure/test/remove.
 - `settings_support.py` — support contact.
 - `settings_payment.py` — UPI/payee/API key/merchant/payment toggle.
-- `settings_input.py` — central text router, `/cancel`, inline cancel.
+- `settings_input.py` — central text router, `/cancel`, inline cancel. Also owns the separate `filters.photo` handler for Start Manager photo uploads (group 1).
+- `settings_start_manager.py` — **new (14 July 2026)**. Full Settings UI for the Start Manager: home, photo flow, message flow, button CRUD. Callback namespace: `settings:stmgr:*`.
 
 ---
 
@@ -264,6 +265,7 @@ Keep these namespaces stable unless migration/backward compatibility is handled.
 - `settings:admins:*`
 - `settings:payment:*`
 - `settings:support:*`
+- `settings:stmgr:*` ← added 14 July 2026 (Start Manager UI)
 - `settings:flow:cancel`
 - `chaccess:approve:{access_id}`
 
@@ -487,6 +489,7 @@ Do not silently rewrite old access records to a newly configured product channel
 - Users
 - Admin
 - Premium
+- **Start Manager** ← added 14 July 2026
 - Support
 - Payment
 
@@ -526,6 +529,11 @@ One active session per staff user. TTL is controlled by `ADMIN_SESSION_TTL_MINUT
 - `edit_plan_duration`
 - `edit_plan_rate`
 - `set_support_id`
+- `set_start_photo` ← added 14 July 2026 (text URL step; photo upload handled by separate `filters.photo` handler)
+- `set_start_message` ← added 14 July 2026
+- `add_start_btn` ← added 14 July 2026 (multi-step: label → type → URL/product)
+- `edit_start_btn_label` ← added 14 July 2026
+- `edit_start_btn_url` ← added 14 July 2026
 
 When adding a new Settings input flow:
 
@@ -553,6 +561,7 @@ When adding a new Settings input flow:
 - `admin_sessions`
 - `channel_access`
 - `channel_access_history`
+- `start_manager` ← added 14 July 2026 (singleton: `_id: "start_manager_config"`; no index needed)
 
 ### Important indexes
 
@@ -711,14 +720,14 @@ Impact:
 
 Reload the updated record or construct the final audit snapshot after revocation.
 
-### MEDIUM — duplicate `back_start` callback handlers
+### RESOLVED — duplicate `back_start` callback handlers
 
-Files:
+> Fixed 14 July 2026 as part of the Start Manager dynamic-renderer refactor.
 
-- `plugins/start.py`
-- `plugins/help.py`
-
-Both register the same filter `^back_start$` in the default callback group. Their logic is nearly duplicated, but registration order can decide which one handles the event. Keep one canonical handler and import shared builders rather than registering two.
+The duplicate `@Client.on_callback_query(filters.regex("^back_start$"))` handler
+was removed from `plugins/start.py`. `plugins/help.py` is now the single
+canonical handler. It calls `build_dynamic_start_screen()` from `start.py` and
+edits the current message in-place.
 
 ### MEDIUM — maintenance behavior is inconsistent for dynamic admins
 
@@ -867,7 +876,16 @@ The bot currently supports:
 - expiry channel removal and invite cleanup;
 - owner recheck of eligible legacy failed orders;
 - **staff admin order-reporting commands `/id`, `/amount`, `/ord` (added 13 Jul 2026)**;
-- **repeat-purchase channel access fix: pre-delivery unban + stale-record reset (added 13 Jul 2026)**.
+- **repeat-purchase channel access fix: pre-delivery unban + stale-record reset (added 13 Jul 2026)**;
+- **Start Manager: fully dynamic `/start` photo/message/buttons configurable from Settings (added 14 Jul 2026)**.
+
+### Key invariants added in the 14 Jul 2026 session
+
+- `build_dynamic_start_screen(user, bot_name)` in `start.py` is the **single canonical renderer** for the `/start` UI. Both `/start` and `back_start` call it. Do not add a third call site that assembles the start screen independently.
+- `database/start_manager.py` is the **only** place that reads or writes the `start_manager` singleton document. Plugins must not access the `start_manager` collection directly.
+- `get_effective_buttons()` must always be called for the live `/start` render; it filters out unavailable product buttons at call time. Callers must not cache the result across requests.
+- The `back_start` callback now lives **only** in `help.py`. Do not re-add it to `start.py`.
+- The Start Manager photo upload (file) and photo URL (text) are handled by two separate routes in `settings_input.py` — `settings_photo_router` (group 1, `filters.photo`) and the existing text router. The text-route handler for `set_start_photo` processes URL input only; it must not try to access `message.photo`.
 
 ### Key invariants added in the 13 Jul 2026 session
 

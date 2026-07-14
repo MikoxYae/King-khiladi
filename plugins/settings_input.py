@@ -5,8 +5,8 @@ the next private text message from that same user is routed here instead of
 being treated as an ordinary message. This is the *only* plugin that reads
 ``admin_sessions`` for dispatch -- individual flow step handlers live next to
 the feature they belong to (settings_admins.py, settings_support.py,
-settings_payment.py, settings_premium.py) and are simply looked up here by
-the session's ``flow`` name.
+settings_payment.py, settings_premium.py, settings_start_manager.py) and are
+simply looked up here by the session's ``flow`` name.
 
 Command prefix handling
 ------------------------------------
@@ -51,6 +51,37 @@ from plugins._settings_flow import delete_user_input, edit_session_menu, get_ses
 
 log = logging.getLogger("miko")
 
+
+# ---------------------------------------------------------------------------
+# Lazy-import shims for Start Manager flow handlers.
+# Defined before _FLOW_HANDLERS so they can be referenced in the dict.
+# ---------------------------------------------------------------------------
+
+async def _stmgr_photo_text(client, message, session):
+    from plugins.settings_start_manager import handle_set_start_photo_text_input
+    return await handle_set_start_photo_text_input(client, message, session)
+
+
+async def _stmgr_message(client, message, session):
+    from plugins.settings_start_manager import handle_set_start_message_input
+    return await handle_set_start_message_input(client, message, session)
+
+
+async def _stmgr_add_btn(client, message, session):
+    from plugins.settings_start_manager import handle_add_start_btn_input
+    return await handle_add_start_btn_input(client, message, session)
+
+
+async def _stmgr_edit_btn_label(client, message, session):
+    from plugins.settings_start_manager import handle_edit_start_btn_label_input
+    return await handle_edit_start_btn_label_input(client, message, session)
+
+
+async def _stmgr_edit_btn_url(client, message, session):
+    from plugins.settings_start_manager import handle_edit_start_btn_url_input
+    return await handle_edit_start_btn_url_input(client, message, session)
+
+
 # flow name -> async handler(client, message, session)
 _FLOW_HANDLERS = {
     "add_admin": settings_admins.handle_add_admin_input,
@@ -68,6 +99,12 @@ _FLOW_HANDLERS = {
     "edit_plan_duration": settings_premium.handle_edit_plan_duration_input,
     "edit_plan_rate": settings_premium.handle_edit_plan_rate_input,
     "set_channel_id": settings_channel.handle_set_channel_id_input,
+    # Start Manager flows
+    "set_start_photo": _stmgr_photo_text,
+    "set_start_message": _stmgr_message,
+    "add_start_btn": _stmgr_add_btn,
+    "edit_start_btn_label": _stmgr_edit_btn_label,
+    "edit_start_btn_url": _stmgr_edit_btn_url,
 }
 
 
@@ -102,6 +139,7 @@ async def _render_return_view(
     ``return_view`` tokens and their targets:
 
     - ``settings_home``              -> Settings main menu
+    - ``start_manager_home``         -> Start Manager home
     - ``admins_home``                -> Admin management home
     - ``admin_list``                 -> Admin list page 0
     - ``support_home``               -> Support settings
@@ -122,6 +160,15 @@ async def _render_return_view(
                 message_to_edit,
                 caption_or_text=SETTINGS_CAPTION,
                 keyboard=get_settings_keyboard(),
+            )
+
+        elif return_view == "start_manager_home":
+            from plugins.settings_start_manager import build_home_caption, get_home_keyboard
+            caption = await build_home_caption()
+            await edit_menu_message(
+                message_to_edit,
+                caption_or_text=caption,
+                keyboard=get_home_keyboard(),
             )
 
         elif return_view == "admins_home":
@@ -166,7 +213,6 @@ async def _render_return_view(
             from database import catalog as _cat
             product = await _cat.get_product_by_code(code)
             if product is None or product.get("deleted"):
-                # Fallback: products list
                 text, keyboard = await settings_premium.build_products_list()
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
             else:
@@ -218,7 +264,6 @@ async def _render_return_view(
                 )
 
         else:
-            # Unknown token -- safe fallback to settings home.
             log.warning("Unknown return_view token %r; falling back to settings_home.", return_view)
             await edit_menu_message(
                 message_to_edit,
@@ -231,7 +276,7 @@ async def _render_return_view(
 
 
 # ---------------------------------------------------------------------------
-# Message router
+# Message router (text)
 # ---------------------------------------------------------------------------
 
 @Client.on_message(filters.private & filters.text, group=1)
@@ -265,6 +310,34 @@ async def settings_input_router(client: Client, message: Message) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Photo message router (Start Manager photo upload only)
+# ---------------------------------------------------------------------------
+
+@Client.on_message(filters.private & filters.photo, group=1)
+async def settings_photo_router(client: Client, message: Message) -> None:
+    """Route photo messages to active Start Manager photo-input flows.
+
+    Only intercepts when the user has an active ``set_start_photo`` session.
+    All other photo messages pass through unaffected.
+    """
+    user_id = message.from_user.id
+
+    session = await get_session(user_id)
+    if session is None:
+        return
+
+    if session.get("flow") != "set_start_photo":
+        return
+
+    if not await is_staff(user_id):
+        await clear_session(user_id)
+        return
+
+    from plugins.settings_start_manager import handle_set_start_photo_upload
+    await handle_set_start_photo_upload(client, message, session)
+
+
+# ---------------------------------------------------------------------------
 # Text cancel command  (/cancel  !cancel  .cancel)
 # ---------------------------------------------------------------------------
 
@@ -278,24 +351,19 @@ async def settings_cancel_command(client: Client, message: Message) -> None:
     session = await get_session(user_id)
 
     if session is None:
-        # No active session -- one short reply is acceptable because there is
-        # no known persistent form message to edit.
         await message.reply_text("<b>ɴᴏᴛʜɪɴɢ ᴛᴏ ᴄᴀɴᴄᴇʟ.</b>")
         return
 
     return_view: str = session.get("return_view", "settings_home")
 
-    # Delete the cancel command itself best-effort before clearing the session.
     await delete_user_input(message)
     await clear_session(user_id)
 
-    # Try to find and edit the original bot Settings card.
     menu_msg = await get_session_menu_message(client, session)
     if menu_msg is not None:
         await _render_return_view(client, menu_msg, return_view, user_id=user_id)
         return
 
-    # Fallback: original message is gone; send a brief confirmation.
     try:
         await client.send_message(user_id, "<b>ᴄᴀɴᴄᴇʟʟᴇᴅ.</b>")
     except Exception:  # noqa: BLE001
@@ -317,7 +385,6 @@ async def settings_flow_cancel_callback(client: Client, callback_query: Callback
     """
     user_id = callback_query.from_user.id
 
-    # Re-check staff permission.
     if not await is_staff(user_id):
         await safe_answer_callback(
             callback_query, "ʏᴏᴜ ᴀʀᴇ ɴᴏᴛ ᴀᴜᴛʜᴏʀɪᴢᴇᴅ.", show_alert=True
@@ -334,7 +401,6 @@ async def settings_flow_cancel_callback(client: Client, callback_query: Callback
         return_view: str = session.get("return_view", "settings_home")
         await clear_session(user_id)
     else:
-        # Stale button -- no active session.
         return_view = "settings_home"
 
     await safe_answer_callback(callback_query)

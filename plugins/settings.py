@@ -31,9 +31,12 @@ def get_settings_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("ᴘʀᴇᴍɪᴜᴍ", callback_data="settings:premium"),
-                InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", callback_data="settings:support"),
+                InlineKeyboardButton("sᴛᴀʀᴛ ᴍᴀɴᴀɢᴇʀ", callback_data="settings:stmgr:home"),
             ],
-            [InlineKeyboardButton("ᴘᴀʏᴍᴇɴᴛ", callback_data="settings:payment")],
+            [
+                InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", callback_data="settings:support"),
+                InlineKeyboardButton("ᴘᴀʏᴍᴇɴᴛ", callback_data="settings:payment"),
+            ],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="back_start")],
         ]
     )

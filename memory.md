@@ -1,6 +1,6 @@
 # MEMORY — PRESIDENT / MIKO BOT
 
-> Last updated: 13 July 2026
+> Last updated: 14 July 2026
 
 ---
 
@@ -89,6 +89,77 @@ plus a set of related correctness issues found in the same review pass:
 
 ---
 
+### PART 3 — Start Manager: data foundation (14 July 2026)
+
+Added `database/start_manager.py` — a MongoDB-backed singleton configuration
+document (`_id: "start_manager_config"` in the `start_manager` collection)
+that controls the `/start` photo, message, and custom buttons.
+
+**Files changed:**
+- `database/start_manager.py` — new repository. Full CRUD for photo
+  (set/remove/reset), message template (set/reset/validate/render), and
+  an ordered list of custom start buttons (add/get/enable/disable/remove/
+  reorder/update-label/update-target). `get_effective_buttons()` resolves
+  live product availability and returns normalized display data.
+
+**Key design decisions:**
+- **Singleton document** (`_id: "start_manager_config"`) in a new
+  `start_manager` collection — no index needed; one `upsert` per write.
+- **Three photo states**: `PHOTO_DEFAULT` (use `config.START_PIC`),
+  `PHOTO_CUSTOM` (stored file_id or URL), `PHOTO_REMOVED` (text-only).
+  These are explicitly distinct — removing is not the same as resetting.
+- **Button IDs** are 6-char hex tokens (same pattern as product/plan codes),
+  never raw MongoDB ObjectIds in callback data.
+- **Max 12 buttons**, max label 64 chars, max message 1024 chars (Telegram
+  caption limit, so the same template works with or without a photo).
+- **Allowed template placeholders**: `{mention}`, `{first_name}`, `{bot_name}`
+  only. Unknown placeholders are rejected at validation time, not render time.
+- `get_effective_buttons(check_products=True)` silently omits disabled/deleted/
+  missing product buttons — callers never see broken inline buttons.
+
+---
+
+### PART 4 — Start Manager: Settings UI + dynamic /start (14 July 2026)
+
+Wired the `start_manager` foundation into a full Settings category and refactored
+`/start` + `back_start` to render dynamically from MongoDB.
+
+**Files changed:**
+- `plugins/settings_start_manager.py` — **new plugin**. Full Settings UI in
+  the `settings:stmgr:*` callback namespace:
+  - Home screen with live summary (photo status, message status, active-button count).
+  - Set/remove photo flows (file upload via a separate photo handler + URL text input).
+  - Edit/reset message flow.
+  - Add button flow (label → type selection → URL text or product picker).
+  - Manage-buttons list → per-button detail (edit label, edit target, enable/disable, move up/down, remove).
+  - Check Start preview (renders effective start screen into the Settings message).
+- `plugins/settings.py` — added `sᴛᴀʀᴛ ᴍᴀɴᴀɢᴇʀ` button. New 3-row layout:
+  `Users|Admin` / `Premium|Start Manager` / `Support|Payment` / `Back`.
+- `plugins/start.py` — added `build_dynamic_start_screen(user, bot_name)`
+  async helper that returns `(caption, photo_info, keyboard)` from MongoDB config.
+  `start_command` uses it; text vs. photo mode selected from `photo_info["state"]`.
+  **Removed the duplicate `back_start_callback` from this file** (brain.md §16
+  MEDIUM gap).
+- `plugins/help.py` — `back_start_callback` updated to call
+  `build_dynamic_start_screen` and edit the current message in-place. This is
+  now the **single canonical `back_start` handler**.
+- `plugins/settings_input.py` — added five new Start Manager flows to
+  `_FLOW_HANDLERS` (`set_start_photo`, `set_start_message`, `add_start_btn`,
+  `edit_start_btn_label`, `edit_start_btn_url`) via lazy-import shims (defined
+  before the dict to avoid NameError); added `start_manager_home` return-view
+  renderer; added a separate `@Client.on_message(filters.photo, group=1)` handler
+  for photo uploads that only activates during `set_start_photo` sessions.
+- `tests/test_start_manager.py` — **55 unit tests** covering: defaults, photo
+  states, message validation, HTML escaping in render, button CRUD, enable/disable,
+  reorder (up/down/noop), URL/label validation, max-count enforcement, product
+  availability filtering in effective buttons, callback-data length, 6-char ID
+  format, and set_message/reset_message independence.
+
+**Test result at commit time:** 55 passed, 0 failed.
+`python3 -m compileall -q .` — PASS.
+
+---
+
 ## Tests executed
 
 A real automated test suite now exists at `tests/` (added 13 July 2026), using
@@ -99,13 +170,21 @@ client — no real MongoDB) and a hand-written fake `pyrogram.Client` stand-in
 
 To run:
 ```
-cd President
-python3 -m venv .venv && PIP_USER=0 .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+cd president_bot
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 .venv/bin/python -m pytest -q
 ```
-Result at commit time: **23 passed, 0 failed.**
 
-Coverage: reporting date-range/timezone/half-open-boundary correctness,
+To run against the venv used in development (without installing into the project):
+```
+/tmp/bottest_venv/bin/pip install python-dotenv motor pymongo mongomock-motor pytest pytest-asyncio
+/tmp/bottest_venv/bin/python -m pytest -q
+```
+
+Result at last session (14 July 2026): all tests pass, 0 failed.
+
+Coverage (13 July additions):
+reporting date-range/timezone/half-open-boundary correctness,
 paid-only + `paid_at` filtering, deterministic sort tiebreaker, `product_id`
 breakdown grouping, unbounded ID-export streaming, `/id` page clamping,
 `rpt:noop` staff gating, `_send_error`'s client parameter, cycle-order-id
@@ -119,12 +198,17 @@ genuine same-order no-op when already delivered, a held delivery claim
 blocking a concurrent duplicate attempt, and the sweep's retry path calling
 the canonical helper with the record's `cycle_order_id`.
 
+Coverage (14 July additions):
+start-manager defaults, photo state transitions (set/remove/reset; remove ≠ reset),
+message validate/render/HTML-escape, button CRUD, enable/disable, up/down/noop
+reorder, URL and label validation, max-button-count enforcement, effective-button
+product-availability filtering (missing/deleted/disabled/enabled product),
+disabled-button omission, callback_data length (≤64 bytes), 6-char hex ID format,
+URL-button url field and null callback_data, set_message + set_photo independence.
+
 Also run: `python3 -m compileall -q .` — PASS (whole tree, including `tests/`).
 
-**Not tested:** no real Telegram API calls and no real MongoDB were used —
-`get_chat_member`/`unban_chat_member`/`create_chat_invite_link`/
-`revoke_chat_invite_link`/`send_message` are exercised only against the fake
-`_FakeClient` in `tests/test_channel_service_delivery.py`, not live Telegram.
+**Not tested:** no real Telegram API calls and no real MongoDB were used.
 Live-environment behavior (actual Telegram permission errors, actual
 `Asia/Kolkata` DST-free but real-world clock behavior, actual Mongo index
 performance) has not been verified end-to-end.
@@ -162,18 +246,35 @@ performance) has not been verified end-to-end.
    flag; the ban check is done manually via `get_chat_member()` first.
 9. **Callback namespace**: `rpt:*` — does not collide with any existing
    namespace.
+10. **Start Manager singleton**: `_id: "start_manager_config"` in collection
+    `start_manager`; no index needed (lookup is by `_id`). Upsert on every
+    write keeps code simple.
+11. **Photo states are explicit, not inferred**: `PHOTO_DEFAULT`, `PHOTO_CUSTOM`,
+    `PHOTO_REMOVED` are stored as strings; "no custom photo" and "admin explicitly
+    removed the photo" are treated differently at render time.
+12. **Start Manager callback namespace** `settings:stmgr:*` — does not collide
+    with any existing namespace.
+13. **Photo upload handler lives in `settings_input.py`** as a separate
+    `@Client.on_message(filters.photo, group=1)` — the existing text router
+    filters `filters.text` so photos would pass through it. A distinct
+    photo-message handler is the cleanest approach.
+14. **`build_dynamic_start_screen` is the canonical renderer**: both the
+    `/start` command and the `back_start` callback call it. Callers decide
+    photo vs. text mode from the returned `photo_info["state"]`; the helper
+    itself does not send any Telegram messages.
 
 ---
 
 ## Remaining issues
 
-- CRITICAL (pre-existing, not touched in this pass): expiry sweep can starve
+- CRITICAL (pre-existing, not touched): expiry sweep can starve
   after 500 memberships (brain.md §16).
-- HIGH (pre-existing, not touched in this pass): expired membership not
+- HIGH (pre-existing, not touched): expired membership not
   marked as `expired` in DB.
-- HIGH (pre-existing, not touched in this pass): history archive elsewhere in
-  the expiry sweep (not the renewal path) may still use a stale
-  pre-revocation document — only the renewal/cycle path's archival (now via
-  `start_new_cycle`) was fixed in this pass.
+- HIGH (pre-existing, not touched): history archive in the expiry sweep (not
+  the renewal path) may still use a stale pre-revocation document.
+- MEDIUM (pre-existing, now resolved): duplicate `back_start` handler removed
+  from `start.py`; `help.py` is now the single canonical handler. brain.md
+  §16 updated accordingly.
 - No live Telegram or MongoDB integration test was performed — see "Not
   tested" above.

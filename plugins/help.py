@@ -1,4 +1,9 @@
-"""Help menu: /help command plus its callback navigation."""
+"""Help menu: /help command plus its callback navigation.
+
+This file owns the single canonical ``back_start`` callback handler.
+(start.py previously registered the same filter — that duplicate was
+removed as part of the Start Manager refactor; brain.md §16 MEDIUM gap.)
+"""
 
 import logging
 
@@ -82,11 +87,18 @@ async def open_help_callback(client: Client, callback_query: CallbackQuery) -> N
 
 @Client.on_callback_query(filters.regex("^back_start$"))
 async def back_start_callback(client: Client, callback_query: CallbackQuery) -> None:
-    # Imported lazily to avoid a circular import between start.py and help.py.
-    from database.admins import is_staff
-    from plugins.start import get_start_caption, get_start_keyboard
+    """Canonical back_start handler — navigates to the dynamic /start screen.
 
-    if is_maintenance_blocked(callback_query.from_user.id) and not await is_staff(callback_query.from_user.id):
+    Edits the existing message in-place (caption or text) so no new message
+    is created during callback navigation.  This is the single handler for
+    ``back_start``; the duplicate in the old start.py has been removed.
+    """
+    from database.admins import is_staff
+    from plugins.start import build_dynamic_start_screen
+
+    user = callback_query.from_user
+
+    if is_maintenance_blocked(user.id) and not await is_staff(user.id):
         await safe_answer_callback(callback_query, MAINTENANCE_ALERT_TEXT, show_alert=True)
         return
 
@@ -96,11 +108,9 @@ async def back_start_callback(client: Client, callback_query: CallbackQuery) -> 
         await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
         return
 
-    caption = get_start_caption(callback_query.from_user, client.bot_name)
-    keyboard = get_start_keyboard(show_settings=await is_staff(callback_query.from_user.id))
+    caption, _photo_info, keyboard = await build_dynamic_start_screen(user, client.bot_name)
 
-    # Answer first to stop the loading spinner immediately; the menu edit
-    # that follows is best-effort and must not block or duplicate this.
+    # Answer first to stop the loading spinner immediately.
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         message,
