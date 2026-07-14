@@ -25,12 +25,21 @@ applied -- safe to replay on crash recovery without double-extension.
 Notification
 ------------
 ``fulfill_paid_order`` does NOT send a user notification. The payment monitor
-edits the QR-code message (or sends one fallback DM) as the single success
-notification. This prevents the double-message problem where the monitor
-edits the QR *and* premium_service sends a separate DM.
+(and the manual pay_check_callback) decide whether to delete the QR message
+(when channel access was delivered -- the Premium Access message is the single
+confirmation) or edit it with an activation card (no channel, or delivery
+failed). This prevents any duplicate-message problem.
+
+Fulfillment result
+------------------
+:class:`FulfillmentResult` is a lightweight dataclass callers use to decide
+the UI path: see its docstring for details.
 """
 
+from __future__ import annotations
+
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
 from bson import ObjectId
@@ -40,6 +49,44 @@ from utils import mask_order_id
 
 log = logging.getLogger("miko")
 
+
+# ---------------------------------------------------------------------------
+# Fulfillment result
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FulfillmentResult:
+    """Structured result from :func:`fulfill_paid_order`.
+
+    Callers use this to decide the post-payment UI:
+
+    * ``success=False`` → membership could not be activated; the order is
+      still at ``status=paid, fulfilled=False`` and will be retried
+      automatically. Never show a success UI.
+    * ``success=True, has_channel=True, channel_delivered=True`` → the
+      Premium Access message was just sent to the buyer -- that message is the
+      single confirmation. **Delete the QR message** (best-effort) so the
+      buyer does not see both.
+    * ``success=True`` and anything else (no channel, or channel delivery
+      failed/was a no-op) → **edit the QR message** in place with a thank-you
+      activation card. If ``has_channel=True, channel_delivered=False`` the
+      channel sweep will retry delivery; premium is already active.
+    """
+
+    success: bool
+    """Membership activated (idempotent) and order marked fulfilled."""
+
+    has_channel: bool = field(default=False)
+    """The product had a configured access channel at fulfillment time."""
+
+    channel_delivered: bool = field(default=False)
+    """``deliver_product_channel_access`` sent a new delivery message in this
+    specific call.  False for no-ops, failures, or when there is no channel."""
+
+
+# ---------------------------------------------------------------------------
+# Order snapshot helpers
+# ---------------------------------------------------------------------------
 
 def _plan_from_order_snapshot(order: dict[str, Any]) -> dict[str, Any]:
     """Build a minimal plan dict from the order's own immutable snapshot fields.
@@ -65,19 +112,24 @@ def _product_from_order_snapshot(order: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> bool:
+# ---------------------------------------------------------------------------
+# Core fulfillment
+# ---------------------------------------------------------------------------
+
+async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> FulfillmentResult:
     """Activate/extend membership for a single paid, unfulfilled order.
 
     Uses the order's own snapshot fields -- never reloads from catalog.
     Idempotent at the order level via the ``fulfilled`` flag and the
     ``applied_order_ids`` membership guard.
 
-    Returns True on success. Never raises for expected error conditions --
-    returns False and logs, so a single bad order never blocks the monitor loop.
+    Returns a :class:`FulfillmentResult`. Never raises for expected error
+    conditions -- logs and returns a failure result, so a single bad order
+    never blocks the monitor loop.
 
-    The ``client`` parameter is accepted for API compatibility but is not
-    used for notification: the payment monitor is responsible for sending
-    the single success notification via ``_edit_or_send``.
+    The ``client`` parameter is used only for channel access delivery (sending
+    the Premium Access message). Notification of activation is the caller's
+    responsibility; this function does NOT edit the QR message itself.
     """
     order_object_id: ObjectId = order["_id"]
 
@@ -97,55 +149,74 @@ async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> bool:
             mask_order_id(order.get("order_id")),
             error,
         )
-        return False
+        return FulfillmentResult(success=False)
 
     await orders.mark_fulfilled(order_object_id)
 
-    # Attempt channel access delivery.  Any failure is caught here so that
+    # Attempt channel access delivery.  Failures are caught here so that
     # premium activation is never rolled back due to a delivery problem.
+    has_channel = False
+    channel_delivered = False
     try:
-        await _try_deliver_channel_access(client, order)
+        has_channel, channel_delivered = await _try_deliver_channel_access(client, order)
     except Exception:  # noqa: BLE001
         log.exception(
-            "Channel access delivery failed for order %s; premium remains active.",
+            "Channel access delivery setup failed for order %s; premium remains active.",
             mask_order_id(order.get("order_id")),
         )
 
-    return True
+    return FulfillmentResult(
+        success=True,
+        has_channel=has_channel,
+        channel_delivered=channel_delivered,
+    )
 
 
-async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> None:
+async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> tuple[bool, bool]:
     """Fetch the product's current access_channel and deliver if configured.
 
-    Uses ``deliver_product_channel_access`` (the central helper) which handles
-    the pre-delivery unban, stale access-record reset for repeat purchases,
-    fresh invite-link generation, and message delivery in one place.
+    Returns ``(has_channel, channel_delivered)``:
+
+    * ``has_channel=False`` -- the product has no ``access_channel``; caller
+      should show the activation card on the QR message.
+    * ``has_channel=True, channel_delivered=True`` -- the Premium Access
+      message was just sent; caller should delete the QR message.
+    * ``has_channel=True, channel_delivered=False`` -- the product has a
+      channel but delivery was a no-op, failed, or raised; caller should show
+      the activation card on the QR message and let the channel sweep retry.
+
+    Unlike the outer ``fulfill_paid_order`` wrapper, this function catches its
+    own delivery exceptions so that ``has_channel`` can still be set correctly
+    even when delivery itself fails.
     """
+    from bson import ObjectId as _ObjectId
+
     from database import catalog as _catalog
+    from database import memberships as _memberships
     from database import settings as _settings_db
     from services.channel_service import deliver_product_channel_access
 
     product_id = order.get("product_id")
     if not product_id:
-        return
+        return False, False
 
-    from bson import ObjectId
-    product_doc = await _catalog.get_product_by_id(ObjectId(str(product_id)))
+    product_doc = await _catalog.get_product_by_id(_ObjectId(str(product_id)))
     if product_doc is None:
-        return
+        return False, False
 
     channel_data = product_doc.get("access_channel")
     if not channel_data:
-        return
+        return False, False
 
-    # Need the live membership for its ObjectId.
-    from database import memberships as _memberships
+    # Product has an access_channel -- from this point, has_channel=True even
+    # if subsequent steps fail.
     user_id = order.get("user_id")
     if not user_id:
-        return
+        return True, False
+
     membership = await _memberships.get_membership(user_id, product_doc["_id"])
     if membership is None:
-        return
+        return True, False
 
     settings_doc = await _settings_db.get_settings()
 
@@ -153,14 +224,20 @@ async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> Non
     product_name: str = order.get("product_name") or product_doc.get("name", "")
     plan_name: str = order.get("plan_name") or ""
 
-    # Use the central helper: handles unban-before-link and stale record reset
-    # for repeat purchases, in addition to the standard delivery flow.
-    await deliver_product_channel_access(
-        client,
-        membership=membership,
-        product_name=product_name,
-        plan_name=plan_name,
-        channel_data=channel_data,
-        settings_doc=settings_doc,
-        order_id=order.get("order_id"),
-    )
+    try:
+        delivered = await deliver_product_channel_access(
+            client,
+            membership=membership,
+            product_name=product_name,
+            plan_name=plan_name,
+            channel_data=channel_data,
+            settings_doc=settings_doc,
+            order_id=order.get("order_id"),
+        )
+        return True, bool(delivered)
+    except Exception:  # noqa: BLE001
+        log.exception(
+            "Channel access delivery raised for order %s; premium remains active.",
+            mask_order_id(order.get("order_id")),
+        )
+        return True, False

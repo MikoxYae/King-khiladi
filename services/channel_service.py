@@ -36,7 +36,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 
 from database import channel_access as ca
 from database import settings as _settings_db
-from utils import mask_order_id, safe_text
+from utils import format_ist, mask_order_id, safe_text
 
 log = logging.getLogger("miko")
 
@@ -315,7 +315,7 @@ async def deliver_product_channel_access(
     channel_data: dict[str, Any],
     settings_doc: dict[str, Any],
     order_id: Optional[str] = None,
-) -> None:
+) -> bool:
     """Central helper for all premium channel access delivery. This is the
     only entry point payment fulfillment paths and the retry sweep should
     call — do not call the internal link/message helper directly.
@@ -392,7 +392,7 @@ async def deliver_product_channel_access(
                     _mask_uid(user_id),
                     channel_id,
                 )
-                return
+                return False
 
     access_id: str = record["access_id"]
     same_order = order_id is not None and record.get("cycle_order_id") == order_id
@@ -427,14 +427,14 @@ async def deliver_product_channel_access(
                 _mask_uid(user_id),
                 channel_id,
             )
-            return
+            return False
         record = new_record
         access_id = record["access_id"]
     elif record.get("access_message_sent"):
         status = record.get("status", "")
         if status not in _TERMINAL_ACCESS_STATUSES:
             # Genuinely already delivered in the current cycle — true no-op.
-            return
+            return False
         # Terminal status on a same-order resume: the previous delivery
         # attempt ended badly (e.g. revoked by an expiry sweep race, or a
         # permission error) and must be retried, not treated as done.
@@ -446,7 +446,7 @@ async def deliver_product_channel_access(
             "channel_service: delivery already in progress for access %s; skipping duplicate attempt.",
             _mask_access_id(access_id),
         )
-        return
+        return False
 
     try:
         if order_id is not None and same_order:
@@ -480,10 +480,10 @@ async def deliver_product_channel_access(
                     channel_id,
                     unban_outcome.detail,
                 )
-            return
+            return False
 
         # Step 4: proceed to invite-link + message delivery ----------------
-        await _deliver_link_and_message(
+        return await _deliver_link_and_message(
             client,
             record=record,
             channel_id=channel_id,
@@ -509,7 +509,7 @@ async def _deliver_link_and_message(
     settings_doc: dict[str, Any],
     expires_at: Optional[datetime],
     is_lifetime: bool,
-) -> None:
+) -> bool:
     """Generate the invite link (if missing) and send the delivery message.
 
     Extracted from the old ``deliver_channel_access`` so both the main
@@ -530,11 +530,11 @@ async def _deliver_link_and_message(
             is_lifetime=is_lifetime,
         )
         if invite_link is None:
-            return  # logged in _create_invite_link
+            return False  # logged in _create_invite_link
         # invite_link already saved inside _create_invite_link
         record = await ca.get_access_by_id(access_id)
         if record is None:
-            return
+            return False
 
     # Step: send delivery message -------------------------------------------
     link_url: Optional[str] = record.get("invite_link")
@@ -543,21 +543,20 @@ async def _deliver_link_and_message(
             "channel_service: invite link missing for access %s; cannot deliver.",
             _mask_access_id(access_id),
         )
-        return
+        return False
 
     support_url = _settings_db.build_support_url(settings_doc)
-    expiry_text = "Lifetime" if is_lifetime else (
-        expires_at.strftime("%d %b %Y, %H:%M UTC") if expires_at else "N/A"
-    )
+    expiry_text = "ʟɪғᴇᴛɪᴍᴇ" if is_lifetime else format_ist(expires_at)
 
     text = (
+        "<b>ᴛʜᴀɴᴋ ʏᴏᴜ</b>\n\n"
         "<b>ᴘʀᴇᴍɪᴜᴍ ᴀᴄᴄᴇss</b>\n\n"
-        f"<b>Product:</b> {safe_text(product_name)}\n"
-        f"<b>Plan:</b> {safe_text(plan_name)}\n"
-        f"<b>Valid Until:</b> {safe_text(expiry_text)}\n\n"
-        "Open the channel link and send a join request.\n\n"
-        "After sending the join request, return here and press "
-        "<b>Click Here To Approve</b>."
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(product_name)}\n"
+        f"<b>ᴘʟᴀɴ:</b> {safe_text(plan_name)}\n"
+        f"<b>ᴠᴀʟɪᴅ ᴜɴᴛɪʟ:</b> {safe_text(expiry_text)}\n\n"
+        "ᴏᴘᴇɴ ᴛʜᴇ ᴄʜᴀɴɴᴇʟ ʟɪɴᴋ ᴀɴᴅ sᴇɴᴅ ᴀ ᴊᴏɪɴ ʀᴇϙᴜᴇsᴛ.\n\n"
+        "ᴀғᴛᴇʀ sᴇɴᴅɪɴɢ ᴛʜᴇ ᴊᴏɪɴ ʀᴇϙᴜᴇsᴛ, ʀᴇᴛᴜʀɴ ʜᴇʀᴇ ᴀɴᴅ ᴘʀᴇss "
+        "<b>ᴄʟɪᴄᴋ ʜᴇʀᴇ ᴛᴏ ᴀᴘᴘʀᴏᴠᴇ</b>."
     )
 
     buttons: list[list[InlineKeyboardButton]] = [
@@ -582,7 +581,7 @@ async def _deliver_link_and_message(
             error_text=f"FloodWait:{fw.value}",
             next_retry_at=datetime.now(timezone.utc) + timedelta(seconds=fw.value + 5),
         )
-        return
+        return False
     except (RPCError, ValueError, TypeError, OSError) as exc:
         await ca.mark_delivery_failed(
             access_id,
@@ -594,7 +593,7 @@ async def _deliver_link_and_message(
             _mask_uid(user_id),
             type(exc).__name__,
         )
-        return
+        return False
 
     await ca.mark_delivery_sent(access_id, chat_id=msg.chat.id, message_id=msg.id)
     log.info(
@@ -602,6 +601,7 @@ async def _deliver_link_and_message(
         _mask_uid(user_id),
         _mask_access_id(access_id),
     )
+    return True
 
 
 async def _create_invite_link(
@@ -817,15 +817,13 @@ async def _edit_approved_message(
     support_url = _settings_db.build_support_url(settings_doc)
     expires_at = record.get("membership_expires_at")
     is_lifetime = bool(record.get("is_lifetime"))
-    expiry_text = "Lifetime" if is_lifetime else (
-        expires_at.strftime("%d %b %Y, %H:%M UTC") if expires_at else "N/A"
-    )
+    expiry_text = "ʟɪғᴇᴛɪᴍᴇ" if is_lifetime else format_ist(expires_at)
     text = (
         "<b>ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ɢʀᴀɴᴛᴇᴅ</b>\n\n"
-        f"<b>Product:</b> {safe_text(record.get('product_name', ''))}\n"
-        f"<b>Plan:</b> {safe_text(record.get('plan_name', ''))}\n"
-        f"<b>Valid Until:</b> {safe_text(expiry_text)}\n\n"
-        "Your channel access is active."
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(record.get('product_name', ''))}\n"
+        f"<b>ᴘʟᴀɴ:</b> {safe_text(record.get('plan_name', ''))}\n"
+        f"<b>ᴠᴀʟɪᴅ ᴜɴᴛɪʟ:</b> {safe_text(expiry_text)}\n\n"
+        "<b>ʏᴏᴜʀ ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ɪs ᴀᴄᴛɪᴠᴇ.</b>"
     )
     invite_link: Optional[str] = record.get("invite_link")
     buttons: list[list[InlineKeyboardButton]] = []
@@ -852,8 +850,8 @@ async def _edit_expired_message(
     support_url = _settings_db.build_support_url(settings_doc)
     text = (
         "<b>ᴘʀᴇᴍɪᴜᴍ ᴇxᴘɪʀᴇᴅ</b>\n\n"
-        f"<b>Product:</b> {safe_text(record.get('product_name', ''))}\n\n"
-        "Your channel access has expired."
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(record.get('product_name', ''))}\n\n"
+        "<b>ʏᴏᴜʀ ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ʜᴀs ᴇxᴘɪʀᴇᴅ.</b>"
     )
     buttons: list[list[InlineKeyboardButton]] = []
     if support_url:

@@ -51,7 +51,7 @@ import config
 from database import orders, settings
 from services.payment_api import PaymentApiClient, PaymentStatusResult
 from services.payment_verification import evaluate_payment_evidence
-from services.premium_service import fulfill_paid_order
+from services.premium_service import FulfillmentResult, fulfill_paid_order
 from utils import mask_order_id, safe_text
 
 log = logging.getLogger("miko")
@@ -185,20 +185,21 @@ class PaymentMonitor:
     async def _retry_unfulfilled_orders(self) -> None:
         """Retry membership activation for orders stuck at status=paid,
         fulfilled=False -- i.e. the payment was verified and claimed, but a
-        prior ``fulfill_paid_order`` call returned False or raised (e.g. a
-        transient membership/DB error, or the process crashed in between).
+        prior ``fulfill_paid_order`` call returned a failure result or raised
+        (e.g. a transient membership/DB error, or the process crashed in
+        between).
 
         Runs on every tick (not just at bot startup) so these orders recover
         automatically without requiring a restart. Idempotent and safe: each
         order is retried a bounded number of times per tick (limit=50),
         ``fulfill_paid_order`` itself is idempotent via ``applied_order_ids``,
-        and the buyer sees exactly one "activated" message -- sent here, the
+        and the buyer sees exactly one success notification -- sent here the
         first time fulfillment actually succeeds.
         """
         stuck_orders = await orders.list_unfulfilled_paid_orders(limit=50)
         for order in stuck_orders:
             try:
-                fulfilled = await fulfill_paid_order(self._client, order)
+                result = await fulfill_paid_order(self._client, order)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - one bad order must not block the rest
@@ -207,12 +208,13 @@ class PaymentMonitor:
                     mask_order_id(order.get("order_id")),
                 )
                 continue
-            if fulfilled:
+            if result.success:
                 log.info(
-                    "Payment monitor: order %s fulfilled on retry.",
+                    "Payment monitor: order %s fulfilled on retry (channel_delivered=%s).",
                     mask_order_id(order.get("order_id")),
+                    result.channel_delivered,
                 )
-                await self._send_activated_message(order)
+                await self._send_activated_message(order, result)
             else:
                 log.warning(
                     "Payment monitor: order %s still unfulfilled after retry; "
@@ -496,12 +498,12 @@ class PaymentMonitor:
             return True
 
         # Activate the membership (idempotent -- safe to replay on crash recovery).
-        # The boolean result MUST be checked: a False/exception result means
-        # the order is claimed (status=paid) but NOT fulfilled, and must NOT
-        # be reported to the buyer as verified/activated.
-        fulfilled = await fulfill_paid_order(self._client, claimed)
-        if fulfilled:
-            await self._send_activated_message(claimed)
+        # The result MUST be checked: success=False means the order is claimed
+        # (status=paid) but NOT fulfilled, and must NOT be reported to the
+        # buyer as verified/activated.
+        result = await fulfill_paid_order(self._client, claimed)
+        if result.success:
+            await self._send_activated_message(claimed, result)
         else:
             log.error(
                 "Order %s was claimed as paid but membership fulfillment failed; "
@@ -544,22 +546,61 @@ class PaymentMonitor:
                 "ᴏᴜʀ ᴛᴇᴀᴍ ᴡɪʟʟ ᴄʜᴇᴄᴋ ᴀɴᴅ ᴀᴄᴛɪᴠᴀᴛᴇ ɪᴛ ᴍᴀɴᴜᴀʟʟʏ.</b>",
             )
 
-    async def _send_activated_message(self, claimed: dict[str, Any]) -> None:
-        """Single success notification, sent only after fulfillment actually
-        succeeds. Shared by the initial claim path and the unfulfilled-order
-        retry path so the buyer sees exactly one activation message either way."""
-        duration_text = (
-            "ʟɪғᴇᴛɪᴍᴇ"
-            if claimed.get("is_lifetime")
-            else f"{claimed.get('duration_days', '?')} ᴅᴀʏs"
+    async def _send_activated_message(
+        self, claimed: dict[str, Any], result: FulfillmentResult
+    ) -> None:
+        """Single success notification, sent only after fulfillment succeeds.
+
+        Shared by the initial claim path and the unfulfilled-order retry path
+        so the buyer sees exactly one success signal either way.
+
+        * ``channel_delivered=True`` -- the Premium Access message already sent
+          is the single confirmation.  Best-effort **delete** the stored QR/
+          payment-order message so the buyer does not see two.
+        * Otherwise -- **edit** the QR message in place with the activation
+          card (thank-you, no "Payment Verified" heading).
+        """
+        from utils import format_ist as _format_ist
+
+        chat_id = claimed.get("chat_id")
+        message_id = claimed.get("message_id")
+
+        if result.channel_delivered:
+            # Premium Access message IS the confirmation — remove the QR.
+            if chat_id and message_id:
+                try:
+                    await self._client.delete_messages(
+                        chat_id=chat_id, message_ids=message_id
+                    )
+                except (RPCError, ValueError, TypeError, OSError) as err:
+                    log.warning(
+                        "Payment monitor: could not delete QR message for user %s "
+                        "after channel delivery (%s); leaving stale.",
+                        claimed.get("user_id"),
+                        type(err).__name__,
+                    )
+            return
+
+        # No channel, or channel delivery was a no-op/failed -- edit/send the
+        # activation card so the buyer still gets a clear success confirmation.
+        if claimed.get("is_lifetime"):
+            validity_line = "<b>ᴠᴀʟɪᴅɪᴛʏ:</b> ʟɪғᴇᴛɪᴍᴇ"
+        else:
+            validity_line = f"<b>ᴠᴀʟɪᴅɪᴛʏ:</b> {claimed.get('duration_days', '?')} ᴅᴀʏs"
+
+        activated_str = _format_ist(datetime.now(timezone.utc))
+        details = (
+            f"<b>ᴏʀᴅᴇʀ ɪᴅ:</b> {safe_text(claimed['order_id'])}\n"
+            f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(claimed['product_name'])}\n"
+            f"<b>ᴘʟᴀɴ:</b> {safe_text(claimed['plan_name'])}\n"
+            f"<b>ᴀᴄᴛɪᴠᴀᴛᴇᴅ:</b> {activated_str}\n"
+            f"{validity_line}"
         )
         await self._edit_or_send(
             claimed,
-            "<b>ᴘᴀʏᴍᴇɴᴛ ᴠᴇʀɪғɪᴇᴅ</b>\n\n"
-            f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(claimed['order_id'])}</b>\n"
-            f"<b>ᴘʀᴏᴅᴜᴄᴛ: {safe_text(claimed['product_name'])}</b>\n"
-            f"<b>ᴘʟᴀɴ: {safe_text(claimed['plan_name'])}</b>\n"
-            f"<b>ᴅᴜʀᴀᴛɪᴏɴ: {duration_text}</b>\n\n"
+            "<b>ᴛʜᴀɴᴋ ʏᴏᴜ</b>\n\n"
+            "<b>ᴘʀᴇᴍɪᴜᴍ ᴀᴄᴛɪᴠᴀᴛᴇᴅ</b>\n\n"
+            f"{details}\n\n"
             "<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ʜᴀs ʙᴇᴇɴ ᴀᴄᴛɪᴠᴀᴛᴇᴅ.</b>",
         )
 
@@ -636,10 +677,25 @@ class PaymentMonitor:
 async def reconcile_unfulfilled_orders(client: Client) -> None:
     """Startup crash-recovery: fulfill any order stuck at status=paid,
     fulfilled=False (the process died between claiming payment and
-    activating membership)."""
+    activating membership).
+
+    Channel delivery is attempted here (via ``fulfill_paid_order``), but
+    notification UI (QR delete / activation card) is intentionally omitted:
+    the monitor loop's ``_retry_unfulfilled_orders`` tick runs shortly after
+    startup and will send the single success notification the first time it
+    sees a still-unfulfilled order.  Sending notification here too would
+    either duplicate it (if the tick also runs) or require the same complex
+    delete-or-edit logic that the monitor already owns.
+    """
     stuck_orders = await orders.list_unfulfilled_paid_orders(limit=500)
     for order in stuck_orders:
         try:
-            await fulfill_paid_order(client, order)
+            result = await fulfill_paid_order(client, order)
+            if result.success:
+                log.info(
+                    "reconcile: order %s activated (channel_delivered=%s).",
+                    mask_order_id(order.get("order_id")),
+                    result.channel_delivered,
+                )
         except Exception:  # noqa: BLE001 - one bad order must not block recovery of the rest
             log.exception("Failed to reconcile unfulfilled order %s.", mask_order_id(order.get("order_id")))

@@ -60,9 +60,9 @@ from database import catalog, orders, settings
 from database.admins import is_owner
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, safe_answer_callback
 from services.payment_verification import evaluate_payment_evidence
-from services.premium_service import fulfill_paid_order
+from services.premium_service import FulfillmentResult, fulfill_paid_order
 from services.qr_service import make_qr
-from utils import html_to_plain_text, is_maintenance_blocked, mask_order_id, safe_text
+from utils import format_ist, html_to_plain_text, is_maintenance_blocked, mask_order_id, safe_text
 
 log = logging.getLogger("miko")
 
@@ -336,31 +336,42 @@ async def buy_plan_callback(client: Client, callback_query: CallbackQuery) -> No
 
 
 def _build_qr_caption(order: dict) -> str:
-    """Build the full QR payment caption including duration and expiry time."""
+    """Build the full QR payment caption including duration and expiry time.
+
+    Caption is split into three visually distinct sections separated by blank
+    lines: heading, order-details block, optional expiry block, and payment
+    instruction block.
+    """
     if order.get("is_lifetime"):
-        duration_line = "<b>ᴅᴜʀᴀᴛɪᴏɴ: ʟɪғᴇᴛɪᴍᴇ</b>"
+        duration_line = "<b>ᴅᴜʀᴀᴛɪᴏɴ:</b> ʟɪғᴇᴛɪᴍᴇ"
     else:
-        duration_line = f"<b>ᴅᴜʀᴀᴛɪᴏɴ: {order['duration_days']} ᴅᴀʏs</b>"
+        duration_line = f"<b>ᴅᴜʀᴀᴛɪᴏɴ:</b> {order['duration_days']} ᴅᴀʏs"
 
     expires_at = order.get("expires_at")
-    if expires_at is not None:
-        expiry_str = expires_at.strftime("%H:%M UTC, %d %b %Y")
-        expiry_line = f"<b>ᴇxᴘɪʀᴇs: {expiry_str}</b>"
-    else:
-        expiry_line = ""
+    expiry_block = (
+        f"<b>ᴇxᴘɪʀᴇs:</b> {format_ist(expires_at)}"
+        if expires_at is not None
+        else ""
+    )
 
-    parts = [
-        "<b>ᴘᴀʏᴍᴇɴᴛ ᴏʀᴅᴇʀ</b>\n",
-        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>",
-        f"<b>ᴘʀᴏᴅᴜᴄᴛ: {safe_text(order['product_name'])}</b>",
-        f"<b>ᴘʟᴀɴ: {safe_text(order['plan_name'])}</b>",
+    details_block = "\n".join([
+        f"<b>ᴏʀᴅᴇʀ ɪᴅ:</b> {safe_text(order['order_id'])}",
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(order['product_name'])}",
+        f"<b>ᴘʟᴀɴ:</b> {safe_text(order['plan_name'])}",
         duration_line,
-        f"<b>ᴀᴍᴏᴜɴᴛ: ₹{order['amount']}</b>",
-    ]
-    if expiry_line:
-        parts.append(expiry_line)
-    parts.append("\n<b>sᴄᴀɴ ᴛʜᴇ QR ᴄᴏᴅᴇ ᴡɪᴛʜ ᴀɴʏ UPI ᴀᴘᴘ ᴛᴏ ᴘᴀʏ. ᴛʜɪs ᴡɪʟʟ ʙᴇ ᴠᴇʀɪғɪᴇᴅ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ.</b>")
-    return "\n".join(parts)
+        f"<b>ᴀᴍᴏᴜɴᴛ:</b> ₹{order['amount']}",
+    ])
+
+    instruction_block = (
+        "<b>sᴄᴀɴ ᴛʜᴇ QR ᴄᴏᴅᴇ ᴡɪᴛʜ ᴀɴʏ UPI ᴀᴘᴘ ᴛᴏ ᴘᴀʏ.</b>\n"
+        "<b>ᴛʜɪs ᴡɪʟʟ ʙᴇ ᴠᴇʀɪғɪᴇᴅ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ.</b>"
+    )
+
+    sections = ["<b>ᴘᴀʏᴍᴇɴᴛ ᴏʀᴅᴇʀ</b>", details_block]
+    if expiry_block:
+        sections.append(expiry_block)
+    sections.append(instruction_block)
+    return "\n\n".join(sections)
 
 
 def _build_qr_keyboard(order: dict, *, support_url: Optional[str]) -> InlineKeyboardMarkup:
@@ -436,23 +447,31 @@ async def _finalize_terminal_ui(client: Client, message, order: dict, ui_key: st
     await _edit_or_send_status(client, message, order, text=text, keyboard=None)
 
 
-def _build_verified_caption(order: dict) -> str:
-    """Buyer-facing "Payment Verified" caption shown once fulfillment
-    succeeds -- uses only the order's own snapshot fields."""
+def _build_activated_caption(order: dict) -> str:
+    """Buyer-facing activation card shown on the QR message when there is no
+    access channel (or channel delivery failed) -- uses only the order's own
+    immutable snapshot fields.  No "Payment Verified" heading; a thank-you
+    line is used instead so the tone is warmer and there is no duplicate
+    message when the Premium Access DM was already sent."""
     if order.get("is_lifetime"):
-        duration_line = "<b>ᴠᴀʟɪᴅɪᴛʏ: ʟɪғᴇᴛɪᴍᴇ</b>"
+        validity_line = "<b>ᴠᴀʟɪᴅɪᴛʏ:</b> ʟɪғᴇᴛɪᴍᴇ"
     else:
-        duration_line = f"<b>ᴠᴀʟɪᴅɪᴛʏ: {order.get('duration_days', '?')} ᴅᴀʏs</b>"
-    activated_str = datetime.now(timezone.utc).strftime("%H:%M UTC, %d %b %Y")
-    return "\n".join([
-        "<b>ᴘᴀʏᴍᴇɴᴛ ᴠᴇʀɪғɪᴇᴅ</b>\n",
-        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>",
-        f"<b>ᴘʀᴏᴅᴜᴄᴛ: {safe_text(order['product_name'])}</b>",
-        f"<b>ᴘʟᴀɴ: {safe_text(order['plan_name'])}</b>",
-        f"<b>ᴀᴍᴏᴜɴᴛ: ₹{order['amount']}</b>",
-        f"<b>ᴀᴄᴛɪᴠᴀᴛᴇᴅ: {activated_str}</b>",
-        duration_line,
-        "\n<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ʜᴀs ʙᴇᴇɴ ᴀᴄᴛɪᴠᴀᴛᴇᴅ.</b>",
+        validity_line = f"<b>ᴠᴀʟɪᴅɪᴛʏ:</b> {order.get('duration_days', '?')} ᴅᴀʏs"
+
+    activated_str = format_ist(datetime.now(timezone.utc))
+    details_block = "\n".join([
+        f"<b>ᴏʀᴅᴇʀ ɪᴅ:</b> {safe_text(order['order_id'])}",
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(order['product_name'])}",
+        f"<b>ᴘʟᴀɴ:</b> {safe_text(order['plan_name'])}",
+        f"<b>ᴀᴍᴏᴜɴᴛ:</b> ₹{order['amount']}",
+        f"<b>ᴀᴄᴛɪᴠᴀᴛᴇᴅ:</b> {activated_str}",
+        validity_line,
+    ])
+    return "\n\n".join([
+        "<b>ᴛʜᴀɴᴋ ʏᴏᴜ</b>",
+        "<b>ᴘʀᴇᴍɪᴜᴍ ᴀᴄᴛɪᴠᴀᴛᴇᴅ</b>",
+        details_block,
+        "<b>ʏᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ʜᴀs ʙᴇᴇɴ ᴀᴄᴛɪᴠᴀᴛᴇᴅ.</b>",
     ])
 
 
@@ -670,16 +689,28 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
     # (``_retry_unfulfilled_orders``), which is idempotent via
     # ``fulfill_paid_order``'s own ``applied_order_ids`` guard and will send
     # the single "activated" notification once fulfillment actually succeeds.
-    fulfilled = await fulfill_paid_order(client, claimed)
-    if fulfilled:
-        support_url = settings.build_support_url(current_settings)
-        await _edit_or_send_status(
-            client,
-            callback_query.message,
-            claimed,
-            text=_build_verified_caption(claimed),
-            keyboard=_build_verified_keyboard(support_url=support_url),
-        )
+    result = await fulfill_paid_order(client, claimed)
+    if result.success:
+        if result.has_channel and result.channel_delivered:
+            # The Premium Access message already delivered is the single
+            # buyer confirmation.  Best-effort delete the QR/order message
+            # so the buyer does not see two success messages.
+            try:
+                if callback_query.message is not None:
+                    await callback_query.message.delete()
+            except (RPCError, ValueError, TypeError, OSError, AttributeError):
+                pass  # Deletion is best-effort; the old QR becomes stale but harmless.
+        else:
+            # No channel product, or channel delivery was a no-op/failed.
+            # Edit the QR message in place with the activation card.
+            support_url = settings.build_support_url(current_settings)
+            await _edit_or_send_status(
+                client,
+                callback_query.message,
+                claimed,
+                text=_build_activated_caption(claimed),
+                keyboard=_build_verified_keyboard(support_url=support_url),
+            )
         await safe_answer_callback(callback_query)
     else:
         log.error(

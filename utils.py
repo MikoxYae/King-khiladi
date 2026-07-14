@@ -1,8 +1,10 @@
 """Small reusable helpers shared across plugins."""
 
 import re
+from datetime import datetime, timezone
 from html import escape, unescape
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from pyrogram.types import User
 
@@ -126,3 +128,26 @@ def parse_positive_user_id(value: str) -> Optional[int]:
         return None
     parsed = int(cleaned)
     return parsed if parsed > 0 else None
+
+
+# ---------------------------------------------------------------------------
+# Timezone display helper
+# ---------------------------------------------------------------------------
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def format_ist(dt: Optional[datetime]) -> str:
+    """Format a UTC-aware datetime as Indian Standard Time for buyer-facing display.
+
+    All timestamps remain stored as UTC in MongoDB — this converts only at
+    render time so the stored value is never mutated.  Returns ``"N/A"`` when
+    ``dt`` is ``None``.  Naive datetimes are assumed to be UTC (the bot only
+    writes UTC-aware timestamps, so a naive value signals a data anomaly and
+    is handled defensively rather than crashed on).
+    """
+    if dt is None:
+        return "N/A"
+    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_IST).strftime("%d %b %Y, %H:%M IST")
