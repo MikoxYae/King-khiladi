@@ -87,7 +87,7 @@ ORDER_REVIEW_EXPIRED_ALERT_TEXT = "ᴏᴜʀ ᴛᴇᴀᴍ ɪs ʜᴀɴᴅʟɪɴɢ 
 _TERMINAL_UI_TEXT = {
     "expired": (
         "<b>ᴘᴀʏᴍᴇɴᴛ ᴡɪɴᴅᴏᴡ ᴇxᴘɪʀᴇᴅ</b>\n\n{order_line}\n\n"
-        "<b>ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ ғʀᴏᴍ ᴛʜᴇ ʙᴜʏ ᴍᴇɴᴜ.</b>"
+        "<b>ᴛʜɪs qʀ ᴄᴏᴅᴇ ɪs ɴᴏ ʟᴏɴɢᴇʀ ᴠᴀʟɪᴅ. sᴇɴᴅ /start ᴛᴏ ʙᴇɢɪɴ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ.</b>"
     ),
     "failed": (
         "<b>ᴘᴀʏᴍᴇɴᴛ ᴡᴀs ɴᴏᴛ ᴄᴏᴍᴘʟᴇᴛᴇᴅ</b>\n\n{order_line}\n\n"
@@ -438,12 +438,53 @@ async def _edit_or_send_status(
         log.warning("Could not send status message to user %s (%s).", order.get("user_id"), type(error).__name__)
 
 
+async def _delete_and_notify_expired_status(client: Client, message, order: dict, *, text: str) -> None:
+    """QR fully expired: delete the QR message (best-effort) instead of
+    editing it in place, then send exactly one fresh message telling the
+    buyer to send ``/start``. Mirrors
+    ``services.payment_monitor.PaymentMonitor._delete_and_notify_expired``
+    so the manual "Check Payment" tap and the background monitor never
+    disagree about what the buyer sees once an order is expired."""
+    chat_id = order.get("chat_id")
+    message_id = order.get("message_id")
+    if message is not None:
+        chat = getattr(message, "chat", None)
+        chat_id = chat_id or (chat.id if chat is not None else None)
+        message_id = message_id or getattr(message, "id", None)
+
+    if chat_id and message_id:
+        try:
+            await client.delete_messages(chat_id=chat_id, message_ids=message_id)
+        except (RPCError, ValueError, TypeError, OSError) as error:
+            log.warning(
+                "Could not delete expired QR message for user %s (%s); leaving stale.",
+                order.get("user_id"),
+                type(error).__name__,
+            )
+
+    try:
+        await client.send_message(order["user_id"], text)
+    except (RPCError, ValueError, TypeError, OSError) as error:
+        log.warning(
+            "Could not send expiry notification to user %s (%s).", order.get("user_id"), type(error).__name__
+        )
+
+
 async def _finalize_terminal_ui(client: Client, message, order: dict, ui_key: str) -> None:
-    """Edit the QR message once a terminal/no-longer-pollable outcome is
-    reached, removing the "Check Payment" button so it can never be pressed
-    (and never trigger another provider call) again."""
+    """Reach the final UI state for a terminal/no-longer-pollable outcome so
+    the "Check Payment" button can never be pressed (and never trigger
+    another provider call) again.
+
+    ``expired`` is special-cased: the QR itself is deleted (not just edited)
+    since it visually looks like an active, scannable code otherwise. Other
+    terminal outcomes (failed / mismatch) still edit the existing message in
+    place, since those need staff follow-up rather than a "start over" nudge.
+    """
     order_line = f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>"
     text = _TERMINAL_UI_TEXT[ui_key].format(order_line=order_line)
+    if ui_key == "expired":
+        await _delete_and_notify_expired_status(client, message, order, text=text)
+        return
     await _edit_or_send_status(client, message, order, text=text, keyboard=None)
 
 

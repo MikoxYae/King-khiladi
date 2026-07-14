@@ -291,12 +291,7 @@ class PaymentMonitor:
 
         moved = await orders.mark_expired(order["_id"])
         if moved:
-            await self._edit_or_send(
-                order,
-                "<b>ᴘᴀʏᴍᴇɴᴛ ᴡɪɴᴅᴏᴡ ᴇxᴘɪʀᴇᴅ</b>\n\n"
-                f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
-                "<b>ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ ғʀᴏᴍ ᴛʜᴇ ʙᴜʏ ᴍᴇɴᴜ.</b>",
-            )
+            await self._delete_and_notify_expired(order)
 
     # ------------------------------------------------------------------
     # Per-order check (pending)
@@ -668,6 +663,41 @@ class PaymentMonitor:
             await self._client.send_message(user_id, text, reply_markup=keyboard)
         except (RPCError, ValueError, TypeError, OSError) as error:
             log.warning("Could not send status message to user %s (%s).", user_id, type(error).__name__)
+
+    async def _delete_and_notify_expired(self, order: dict[str, Any]) -> None:
+        """A QR's payment window has fully expired (``PAYMENT_ORDER_TTL_MINUTES``,
+        default 5 minutes): the order is no longer polled at all past this
+        point, so the QR itself must not remain on screen looking active.
+
+        Best-effort **delete** the stored QR/payment message, then send a
+        fresh text message telling the buyer to send ``/start`` to begin a
+        new order. Deletion failure (message already gone, too old to
+        delete, etc.) never blocks the notification -- the buyer must always
+        still receive the "expired, start again" message.
+        """
+        chat_id = order.get("chat_id")
+        message_id = order.get("message_id")
+        user_id = order["user_id"]
+
+        if chat_id and message_id:
+            try:
+                await self._client.delete_messages(chat_id=chat_id, message_ids=message_id)
+            except (RPCError, ValueError, TypeError, OSError) as error:
+                log.warning(
+                    "Could not delete expired QR message for user %s (%s); leaving stale.",
+                    user_id,
+                    type(error).__name__,
+                )
+
+        text = (
+            "<b>ᴘᴀʏᴍᴇɴᴛ ᴡɪɴᴅᴏᴡ ᴇxᴘɪʀᴇᴅ</b>\n\n"
+            f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+            "<b>ᴛʜɪs qʀ ᴄᴏᴅᴇ ɪs ɴᴏ ʟᴏɴɢᴇʀ ᴠᴀʟɪᴅ. sᴇɴᴅ /start ᴛᴏ ʙᴇɢɪɴ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ.</b>"
+        )
+        try:
+            await self._client.send_message(user_id, text)
+        except (RPCError, ValueError, TypeError, OSError) as error:
+            log.warning("Could not send expiry notification to user %s (%s).", user_id, type(error).__name__)
 
 
 # ---------------------------------------------------------------------------

@@ -327,6 +327,31 @@ display/UTC storage, the single success-message policy, previously
 undocumented modules/env vars, and the private-repo Replit clone/push
 procedure using only a `GITHUB_TOKEN` secret with a token-free `origin`.
 
+## 14 July 2026 — QR expiry: 5-minute TTL, 15s polling, delete-and-restart
+
+Changed `config.py` defaults only (still overridable via env vars):
+`PAYMENT_ORDER_TTL_MINUTES` 15 → 5, `PAYMENT_POLL_INTERVAL` 10 → 15.
+
+Changed expiry UX so a fully expired QR never lingers looking scannable:
+`services/payment_monitor.PaymentMonitor._delete_and_notify_expired` and
+`plugins/buy._delete_and_notify_expired_status` (used only for the
+`"expired"` terminal outcome via `_finalize_terminal_ui`) now **delete** the
+stored QR message (best-effort) and send exactly one fresh DM telling the
+buyer to send `/start`, instead of editing the QR caption in place. This
+applies identically whether expiry is discovered by the background monitor
+or by a buyer's own "Check Payment" tap (parity preserved). `failed` /
+`order_mismatch` / `amount_mismatch` terminal outcomes are unchanged --
+those still edit the existing message in place since they need staff
+follow-up, not a "start over" nudge.
+
+Tests added in `tests/test_payment_and_access_ux.py`: background-monitor
+delete+notify (happy path, delete-RPC-error swallowed, no stored
+chat/message id), and manual-check parity (asserts the fake message's
+`edit_caption`/`edit_text` are never called, only delete + one DM).
+
+Verified: `python3 -m compileall -q .` clean, `pytest -q` 149 passed (145 +
+4 new).
+
 ## Remaining issues
 
 - CRITICAL (pre-existing, not touched): expiry sweep can starve

@@ -29,6 +29,7 @@ from plugins.buy import (
     _build_qr_caption,
     _build_qr_keyboard,
     _build_verified_keyboard,
+    _finalize_terminal_ui,
 )
 from services.premium_service import FulfillmentResult
 
@@ -342,6 +343,95 @@ async def test_notification_lifetime_activation_card():
     assert client.edited_captions
     _, _, caption = client.edited_captions[0]
     assert "ʟɪғᴇᴛɪᴍᴇ" in caption
+
+
+# ---------------------------------------------------------------------------
+# QR expiry: delete-and-notify (5 minute TTL, restart via /start)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_expiry_deletes_qr_and_sends_start_again_message():
+    """Full expiry deletes the stored QR message (never just edits it in
+    place) and sends exactly one fresh DM telling the buyer to /start."""
+    client = _MonitorClient()
+    monitor = _make_monitor(client)
+    order = _claimed_order(order_id="PR-299-777-20260714-exp")
+
+    await monitor._delete_and_notify_expired(order)
+
+    assert client.deleted == [(777, 42)]
+    assert client.edited_captions == []
+    assert len(client.sent_messages) == 1
+    user_id, text = client.sent_messages[0]
+    assert user_id == 777
+    assert "/start" in text
+    assert "ᴇxᴘɪʀᴇᴅ" in text
+
+
+@pytest.mark.asyncio
+async def test_expiry_notification_still_sent_when_delete_fails():
+    """A delete_messages failure (e.g. already deleted) must not prevent the
+    buyer from receiving the "start again" notification."""
+    client = _MonitorClient(delete_raises=RPCError("MESSAGE_DELETE_FORBIDDEN"))
+    monitor = _make_monitor(client)
+    order = _claimed_order()
+
+    await monitor._delete_and_notify_expired(order)
+
+    assert len(client.sent_messages) == 1
+    assert "/start" in client.sent_messages[0][1]
+
+
+@pytest.mark.asyncio
+async def test_expiry_notification_sent_even_without_stored_qr_reference():
+    """No chat_id/message_id on the order → skip delete, still notify."""
+    client = _MonitorClient()
+    monitor = _make_monitor(client)
+    order = _claimed_order(chat_id=None, message_id=None)
+
+    await monitor._delete_and_notify_expired(order)
+
+    assert client.deleted == []
+    assert len(client.sent_messages) == 1
+
+
+class _ManualCheckClient(_MonitorClient):
+    """Same fake shape, reused for the manual "Check Payment" callback path
+    (``plugins.buy._finalize_terminal_ui``) so background-monitor and
+    manual-check expiry behavior are tested against the same fake."""
+
+
+class _FakeQrMessage:
+    """Minimal stand-in for the Pyrogram message the manual callback holds."""
+
+    class chat:
+        id = 777
+
+    id = 42
+
+    async def edit_caption(self, *, caption, reply_markup=None):
+        raise AssertionError("expired QR must be deleted, not caption-edited")
+
+    async def edit_text(self, *args, **kwargs):
+        raise AssertionError("expired QR must be deleted, not text-edited")
+
+
+@pytest.mark.asyncio
+async def test_manual_check_expiry_deletes_qr_and_sends_start_again_message():
+    """Manual "Check Payment" tap on an already-expired order must match the
+    background monitor exactly: delete the QR, never edit it in place, and
+    send one "/start" notification."""
+    client = _ManualCheckClient()
+    order = _claimed_order(order_id="PR-299-777-20260714-man")
+
+    await _finalize_terminal_ui(client, _FakeQrMessage(), order, "expired")
+
+    assert client.deleted == [(777, 42)]
+    assert client.edited_captions == []
+    assert len(client.sent_messages) == 1
+    user_id, text = client.sent_messages[0]
+    assert user_id == 777
+    assert "/start" in text
 
 
 # ---------------------------------------------------------------------------

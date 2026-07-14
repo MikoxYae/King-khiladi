@@ -86,8 +86,8 @@ cp .env.example .env
 | `MAINTENANCE_MODE` | no | `True` or `False` (default: `False`) |
 | `ORDER_PREFIX` | no | Short alphanumeric order-ID prefix, max 8 chars (default: `PR`) |
 | `PAYMENT_API_BASE_URL` | no | Base URL of the payment-status API (default: `https://ptapi.sellgram.in`) |
-| `PAYMENT_POLL_INTERVAL` | no | Seconds between monitor ticks (default: `10`) |
-| `PAYMENT_ORDER_TTL_MINUTES` | no | Minutes before an unpaid order expires (default: `15`) |
+| `PAYMENT_POLL_INTERVAL` | no | Seconds between monitor ticks (default: `15`) |
+| `PAYMENT_ORDER_TTL_MINUTES` | no | Minutes before an unpaid order's QR expires (default: `5`) |
 | `PAYMENT_MAX_CONCURRENCY` | no | Max concurrent payment-status API calls (default: `5`) |
 | `ADMIN_SESSION_TTL_MINUTES` | no | Minutes an in-progress admin text input is remembered (default: `15`) |
 | `CHANNEL_ACCESS_SWEEP_SECONDS` | no | Seconds between channel-access expiry sweeps (default: `30`, min `10`) |
@@ -219,7 +219,7 @@ Each product can have its own demo, configured from Settings > Premium > (produc
 
 - Selecting a plan creates a pending order and sends a UPI QR code. The order message uses readable, clearly separated sections (heading, order details, expiry, instructions).
 - A background monitor (`services/payment_monitor.py`) polls the configured payment-status API for orders that are due, with bounded concurrency and exponential backoff on errors. Buyers can also trigger a manual check; both paths share the same fail-closed evidence evaluation (`services/payment_verification.py`) and the same idempotent order-claim, so a duplicate confirmation can never double-activate a membership.
-- A confirmed payment atomically transitions the order to `paid` and activates/extends the buyer's membership exactly once; an order that expires before payment is confirmed is marked `expired` and the buyer is notified. A single `txn_failure` from the provider is not terminal -- the order keeps retrying until it expires, at which point it moves to `review`.
+- A confirmed payment atomically transitions the order to `paid` and activates/extends the buyer's membership exactly once. An order that is not paid within `PAYMENT_ORDER_TTL_MINUTES` (default 5 minutes) is checked once more, then marked `expired`: the QR message is deleted (not just edited) and the buyer receives one message telling them to send `/start` to begin a new order -- no further automatic checks ever run for that QR. A single `txn_failure` from the provider is not terminal -- the order keeps retrying every `PAYMENT_POLL_INTERVAL` seconds (default 15s) until it expires, at which point it moves to `review` instead of `expired` if the provider had reported a prior failure.
 - **Single success-message policy:** a completed purchase always produces exactly one success message to the buyer -- never zero, never two. If the product has a configured access channel, the bot delivers channel access and best-effort deletes the old QR/payment message; if channel delivery fails for any reason, the buyer still receives one fallback confirmation rather than losing the only success message. If the product has no access channel, the bot sends one thank-you activation confirmation instead.
 - Repeat purchases always unban the buyer and reset any stale access record before issuing a fresh invite, so a previously-removed buyer can rejoin cleanly.
 - On restart, the bot reconciles any order that was marked `paid` but not yet fulfilled (crash recovery) before resuming normal polling.
