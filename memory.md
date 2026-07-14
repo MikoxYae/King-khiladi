@@ -265,6 +265,36 @@ performance) has not been verified end-to-end.
 
 ---
 
+## 14 July 2026 — Product-specific Demo Manager and two-column product controls
+
+Added a per-product `demo` sub-document (`database/catalog.py`): text or URL
+type, configurable button label, enabled flag, updated_by/at. New Demo
+Manager Settings screen (`plugins/settings_demo.py`, `settings:demo:*`):
+set text/instructions, set link, edit button name, enable/disable, check
+demo, remove demo. Product detail screen converted to two-column layout
+(`plugins/settings_premium.py`). Buyer flow (`plugins/buy.py`) shows a Demo
+button beneath the plan list when a valid enabled demo exists (URL → direct
+button, text → `buy:demo:{code}` callback rendering the same content used by
+Check Demo). Start Manager (`database/start_manager.py`,
+`plugins/settings_start_manager.py`) gained a `BTN_PRODUCT_DEMO` button type
+so a Start button can open a product's demo directly, following the same
+availability-filtering shape as `BTN_PRODUCT`.
+
+Tests: `tests/test_product_demo.py` — independent per-product demos, text
+validation, URL scheme validation (http/https/tg, invalid rejection),
+enable/disable/remove, hidden-when-invalid checks, buyer button row
+behavior (url vs. callback vs. none), two-column keyboard shape, Start
+Manager Product Demo availability (present, omitted after removal, omitted
+when product deleted), missing-target rejection, and text-content renderer
+parity between buyer flow and Check Demo.
+
+Also run: `python3 -m compileall -q .` — PASS (whole tree). Full suite:
+104 passed (78 pre-existing + 26 new).
+
+**Not tested:** no real Telegram API calls and no real MongoDB were used;
+live rendering of the two-column keyboard and Demo Manager screen inside an
+actual Telegram client was not visually verified.
+
 ## Remaining issues
 
 - CRITICAL (pre-existing, not touched): expiry sweep can starve

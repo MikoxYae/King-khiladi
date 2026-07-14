@@ -148,14 +148,22 @@ async def settings_premium_products_callback(client: Client, callback_query: Cal
 
 def build_product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
     toggle_label = "ᴅɪsᴀʙʟᴇ" if product["enabled"] else "ᴇɴᴀʙʟᴇ"
+    code = product["code"]
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("ʀᴇɴᴀᴍᴇ", callback_data=f"settings:premium:rename:{product['code']}")],
-            [InlineKeyboardButton(toggle_label, callback_data=f"settings:premium:toggle:{product['code']}")],
-            [InlineKeyboardButton("ᴠɪᴇᴡ ᴘʟᴀɴs", callback_data=f"settings:premium:plans:{product['code']}")],
-            [InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")],
-            [InlineKeyboardButton("ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:{product['code']}")],
-            [InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴘʀᴏᴅᴜᴄᴛ", callback_data=f"settings:premium:remove:{product['code']}")],
+            [
+                InlineKeyboardButton("ʀᴇɴᴀᴍᴇ", callback_data=f"settings:premium:rename:{code}"),
+                InlineKeyboardButton(toggle_label, callback_data=f"settings:premium:toggle:{code}"),
+            ],
+            [
+                InlineKeyboardButton("ᴠɪᴇᴡ ᴘʟᴀɴs", callback_data=f"settings:premium:plans:{code}"),
+                InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{code}"),
+            ],
+            [
+                InlineKeyboardButton("ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:{code}"),
+                InlineKeyboardButton("ᴅᴇᴍᴏ", callback_data=f"settings:demo:{code}"),
+            ],
+            [InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴘʀᴏᴅᴜᴄᴛ", callback_data=f"settings:premium:remove:{code}")],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")],
         ]
     )

@@ -210,6 +210,22 @@ async def buy_home_callback(client: Client, callback_query: CallbackQuery) -> No
     )
 
 
+def _demo_button_row(product: dict) -> Optional[list[InlineKeyboardButton]]:
+    """Build the buyer-facing Demo button row for a product's plan screen.
+
+    Returns ``None`` (no row, never an empty row) when the product has no
+    valid enabled demo. A product's demo is never shown for a different
+    product's code.
+    """
+    if not catalog.has_valid_enabled_demo(product):
+        return None
+    demo = product["demo"]
+    label = demo.get("button_text") or catalog.DEMO_DEFAULT_BUTTON_TEXT
+    if demo["type"] == catalog.DEMO_TYPE_URL:
+        return [InlineKeyboardButton(label, url=demo["content"])]
+    return [InlineKeyboardButton(label, callback_data=f"buy:demo:{product['code']}")]
+
+
 @Client.on_callback_query(filters.regex(r"^buy:product:([0-9a-f]{6})$"))
 async def buy_product_callback(client: Client, callback_query: CallbackQuery) -> None:
     if not await _guarded(callback_query):
@@ -230,6 +246,9 @@ async def buy_product_callback(client: Client, callback_query: CallbackQuery) ->
         [InlineKeyboardButton(_plan_label(plan), callback_data=f"buy:plan:{plan['code']}")]
         for plan in plans
     ]
+    demo_row = _demo_button_row(product)
+    if demo_row is not None:
+        rows.append(demo_row)
     rows.append([InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="buy:home")])
 
     await safe_answer_callback(callback_query)
@@ -237,6 +256,43 @@ async def buy_product_callback(client: Client, callback_query: CallbackQuery) ->
         callback_query.message,
         caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>ᴄʜᴏᴏsᴇ ᴀ ᴘʟᴀɴ</b>",
         keyboard=InlineKeyboardMarkup(rows),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^buy:demo:([0-9a-f]{6})$"))
+async def buy_demo_callback(client: Client, callback_query: CallbackQuery) -> None:
+    """Show a product's text/instructions demo inside the buyer's menu message.
+
+    URL-type demos never reach this handler -- they use a direct ``url=``
+    button on the plan screen instead. Only this product's own demo content
+    is ever rendered; a stale/foreign product code yields the standard
+    not-found alert rather than any other product's demo.
+    """
+    if not await _guarded(callback_query):
+        return
+
+    code = callback_query.matches[0].group(1)
+    product = await catalog.get_product_by_code(code)
+    if product is None or not product.get("enabled") or product.get("deleted"):
+        await safe_answer_callback(callback_query, NOT_FOUND_ALERT_TEXT, show_alert=True)
+        return
+
+    if not catalog.has_valid_enabled_demo(product) or product["demo"]["type"] != catalog.DEMO_TYPE_TEXT:
+        await safe_answer_callback(callback_query, NOT_FOUND_ALERT_TEXT, show_alert=True)
+        return
+
+    from plugins.settings_demo import render_demo_content
+
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        callback_query.message,
+        caption_or_text=(
+            f"<b>{safe_text(product['name'])}</b>\n\n"
+            f"{render_demo_content(product['demo'])}"
+        ),
+        keyboard=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"buy:product:{code}")]]
+        ),
     )
 
 

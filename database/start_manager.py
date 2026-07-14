@@ -35,8 +35,9 @@ BTN_BUY = "buy"
 BTN_HELP = "help"
 BTN_PRODUCT = "product"
 BTN_URL = "url"
+BTN_PRODUCT_DEMO = "product_demo"
 
-VALID_BTN_TYPES = frozenset({BTN_BUY, BTN_HELP, BTN_PRODUCT, BTN_URL})
+VALID_BTN_TYPES = frozenset({BTN_BUY, BTN_HELP, BTN_PRODUCT, BTN_URL, BTN_PRODUCT_DEMO})
 
 # Allowed placeholder names inside the custom message template
 ALLOWED_PLACEHOLDERS = frozenset({"mention", "first_name", "bot_name"})
@@ -307,7 +308,7 @@ async def add_button(
     if btn_type not in VALID_BTN_TYPES:
         raise ValueError(f"Invalid button type: {btn_type!r}.")
 
-    if btn_type in (BTN_PRODUCT, BTN_URL) and not target:
+    if btn_type in (BTN_PRODUCT, BTN_URL, BTN_PRODUCT_DEMO) and not target:
         raise ValueError(f"A target is required for type {btn_type!r}.")
 
     if btn_type == BTN_URL:
@@ -394,7 +395,7 @@ async def update_button_target(button_id: str, target: str) -> None:
         ok, msg = validate_url(target)
         if not ok:
             raise ValueError(msg)
-    elif btn["type"] == BTN_PRODUCT:
+    elif btn["type"] in (BTN_PRODUCT, BTN_PRODUCT_DEMO):
         if not target:
             raise ValueError("Product code cannot be empty.")
     else:
@@ -544,6 +545,32 @@ async def get_effective_buttons(*, check_products: bool = True) -> list[dict[str
                 continue  # omit broken product buttons
             entry["callback_data"] = f"buy:product:{target}"
             entry["url"] = None
+        elif btn_type == BTN_PRODUCT_DEMO:
+            available = False
+            if target:
+                try:
+                    from database.catalog import get_product_by_code, has_valid_enabled_demo
+                    product = await get_product_by_code(target)
+                    available = bool(
+                        product
+                        and not product.get("deleted")
+                        and product.get("enabled")
+                        and has_valid_enabled_demo(product)
+                    )
+                except Exception:
+                    available = False
+
+            entry["product_available"] = available
+            if not available:
+                continue  # omit broken/unavailable demo buttons
+
+            demo = product["demo"]
+            if demo["type"] == "url":
+                entry["callback_data"] = None
+                entry["url"] = demo["content"]
+            else:
+                entry["callback_data"] = f"buy:demo:{target}"
+                entry["url"] = None
         else:
             continue  # unknown type — skip
 

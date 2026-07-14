@@ -10,6 +10,7 @@ import re
 import secrets
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError, PyMongoError
@@ -17,6 +18,84 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from database.db import get_collection
 
 _CODE_ATTEMPTS = 5
+
+# ---------------------------------------------------------------- demo --
+
+DEMO_TYPE_TEXT = "text"
+DEMO_TYPE_URL = "url"
+VALID_DEMO_TYPES = frozenset({DEMO_TYPE_TEXT, DEMO_TYPE_URL})
+
+# Telegram caption limit is 1024 chars; the demo preview may be shown inside
+# a photo caption (Settings card or buyer plan screen), so the same cap is
+# used regardless of which message type ends up rendering it.
+DEMO_MAX_TEXT_LENGTH = 1024
+DEMO_MAX_LABEL_LENGTH = 64
+DEMO_DEFAULT_BUTTON_TEXT = "ᴅᴇᴍᴏ"
+
+# http/https cover normal links; tg:// covers Telegram deep links (e.g. a
+# t.me-style resolve link opened natively inside the client), matching the
+# reference behaviour of a Demo button that opens a Telegram deep link.
+_VALID_DEMO_URL_SCHEMES = frozenset({"http", "https", "tg"})
+
+
+def validate_demo_text(text: str) -> tuple[bool, str]:
+    """Validate demo text/instructions content.
+
+    Returns ``(True, "")`` on success, ``(False, error_message)`` on failure.
+    """
+    if text is None or not text.strip():
+        return False, "Demo text cannot be empty."
+    if len(text) > DEMO_MAX_TEXT_LENGTH:
+        return False, f"Demo text exceeds {DEMO_MAX_TEXT_LENGTH} characters."
+    return True, ""
+
+
+def validate_demo_url(url: str) -> tuple[bool, str]:
+    """Validate a demo URL (http/https link or ``tg://`` deep link).
+
+    Returns ``(True, "")`` on success, ``(False, error_message)`` on failure.
+    """
+    if url is None:
+        return False, "URL cannot be empty."
+    url = url.strip()
+    if not url:
+        return False, "URL cannot be empty."
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False, "Invalid URL."
+    if parsed.scheme not in _VALID_DEMO_URL_SCHEMES:
+        return False, "URL must start with http://, https://, or tg://."
+    if not parsed.netloc:
+        return False, "Invalid URL: missing domain."
+    return True, ""
+
+
+def validate_demo_button_label(label: str) -> tuple[bool, str]:
+    """Validate a demo button label.
+
+    Returns ``(True, "")`` on success, ``(False, error_message)`` on failure.
+    """
+    if label is None or not label.strip():
+        return False, "Button label cannot be empty."
+    label = label.strip()
+    if len(label) > DEMO_MAX_LABEL_LENGTH:
+        return False, f"Button label exceeds {DEMO_MAX_LABEL_LENGTH} characters."
+    return True, ""
+
+
+def has_valid_enabled_demo(product: Optional[dict[str, Any]]) -> bool:
+    """True when ``product`` has an enabled demo with non-empty content of a
+    recognized type. Pure/synchronous -- safe to call on an already-fetched
+    product document (e.g. from ``list_enabled_products``)."""
+    if not product:
+        return False
+    demo = product.get("demo")
+    if not demo or not demo.get("enabled"):
+        return False
+    if demo.get("type") not in VALID_DEMO_TYPES:
+        return False
+    return bool(demo.get("content"))
 
 
 def _products():
@@ -301,3 +380,92 @@ async def remove_product_access_channel(product_id: ObjectId, actor_id: int) -> 
         )
     except PyMongoError as error:
         raise RuntimeError("Failed to remove product access channel.") from error
+
+
+# ------------------------------------------------------------ product demo --
+
+async def get_product_demo(product_id: ObjectId) -> Optional[dict[str, Any]]:
+    """Return the ``demo`` sub-document for a product, or ``None``.
+
+    Isolated per product: a demo stored under one product's ``_id`` is never
+    visible to, or affected by changes on, another product.
+    """
+    try:
+        doc = await _products().find_one({"_id": product_id}, {"demo": 1})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to fetch product demo.") from error
+    if doc is None:
+        return None
+    return doc.get("demo")
+
+
+async def set_product_demo(
+    product_id: ObjectId,
+    demo_data: dict[str, Any],
+    actor_id: int,
+) -> None:
+    """Set or replace the ``demo`` sub-document on a product.
+
+    Verifies the product exists and is not deleted before saving. Uses an
+    atomic ``$set`` scoped to this product's ``_id`` only, so unrelated
+    products and unrelated fields on this product are untouched.
+    """
+    product = await get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        raise RuntimeError("Product not found.")
+    now = datetime.now(timezone.utc)
+    try:
+        await _products().update_one(
+            {"_id": product_id},
+            {"$set": {
+                "demo": demo_data,
+                "updated_by": actor_id,
+                "updated_at": now,
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to set product demo.") from error
+
+
+async def set_product_demo_enabled(product_id: ObjectId, enabled: bool, actor_id: int) -> None:
+    """Toggle ``demo.enabled`` without touching the rest of the demo content."""
+    product = await get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        raise RuntimeError("Product not found.")
+    if not product.get("demo"):
+        raise RuntimeError("No demo configured for this product.")
+    now = datetime.now(timezone.utc)
+    try:
+        await _products().update_one(
+            {"_id": product_id},
+            {"$set": {
+                "demo.enabled": enabled,
+                "updated_by": actor_id,
+                "updated_at": now,
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to update product demo status.") from error
+
+
+async def remove_product_demo(product_id: ObjectId, actor_id: int) -> None:
+    """Remove the ``demo`` sub-document from a product.
+
+    Verifies the product exists and is not deleted before removing. Only the
+    ``demo`` field is unset -- the product, its plans, access channel,
+    orders, memberships, and historical snapshots are never touched.
+    """
+    product = await get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        raise RuntimeError("Product not found.")
+    now = datetime.now(timezone.utc)
+    try:
+        await _products().update_one(
+            {"_id": product_id},
+            {
+                "$unset": {"demo": ""},
+                "$set": {"updated_by": actor_id, "updated_at": now},
+            },
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to remove product demo.") from error

@@ -5,8 +5,9 @@ the next private text message from that same user is routed here instead of
 being treated as an ordinary message. This is the *only* plugin that reads
 ``admin_sessions`` for dispatch -- individual flow step handlers live next to
 the feature they belong to (settings_admins.py, settings_support.py,
-settings_payment.py, settings_premium.py, settings_start_manager.py) and are
-simply looked up here by the session's ``flow`` name.
+settings_payment.py, settings_premium.py, settings_channel.py,
+settings_demo.py, settings_start_manager.py) and are simply looked up here by
+the session's ``flow`` name.
 
 Command prefix handling
 ------------------------------------
@@ -40,7 +41,14 @@ from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 import config
 from database.admins import is_owner, is_staff
 from database.sessions import clear_session, get_session
-from plugins import settings_admins, settings_channel, settings_payment, settings_premium, settings_support
+from plugins import (
+    settings_admins,
+    settings_channel,
+    settings_demo,
+    settings_payment,
+    settings_premium,
+    settings_support,
+)
 from plugins._menu import (
     MENU_UNAVAILABLE_ALERT_TEXT,
     edit_menu_message,
@@ -99,6 +107,9 @@ _FLOW_HANDLERS = {
     "edit_plan_duration": settings_premium.handle_edit_plan_duration_input,
     "edit_plan_rate": settings_premium.handle_edit_plan_rate_input,
     "set_channel_id": settings_channel.handle_set_channel_id_input,
+    "set_demo_text": settings_demo.handle_set_demo_text_input,
+    "set_demo_url": settings_demo.handle_set_demo_url_input,
+    "edit_demo_label": settings_demo.handle_edit_demo_label_input,
     # Start Manager flows
     "set_start_photo": _stmgr_photo_text,
     "set_start_message": _stmgr_message,
@@ -244,6 +255,17 @@ async def _render_return_view(
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
             else:
                 text, keyboard = await settings_channel.build_channel_screen(product)
+                await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
+
+        elif return_view.startswith("product_demo:"):
+            code = return_view[len("product_demo:"):]
+            from database import catalog as _cat3
+            product = await _cat3.get_product_by_code(code)
+            if product is None or product.get("deleted"):
+                text, keyboard = await settings_premium.build_products_list()
+                await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
+            else:
+                text, keyboard = await settings_demo.build_demo_screen(product)
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
 
         elif return_view.startswith("plan:"):

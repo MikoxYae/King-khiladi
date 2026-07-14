@@ -421,6 +421,7 @@ def _type_selection_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("ᴘʀᴏᴅᴜᴄᴛ", callback_data="settings:stmgr:btn_type:product"),
                 InlineKeyboardButton("ᴜʀʟ", callback_data="settings:stmgr:btn_type:url"),
             ],
+            [InlineKeyboardButton("ᴘʀᴏᴅᴜᴄᴛ ᴅᴇᴍᴏ", callback_data="settings:stmgr:btn_type:product_demo")],
             [_CANCEL_BTN],
         ]
     )
@@ -511,6 +512,41 @@ async def stmgr_btn_type_callback(client: Client, callback_query: CallbackQuery)
             keyboard=InlineKeyboardMarkup(rows),
         )
 
+    elif btn_type == sm.BTN_PRODUCT_DEMO:
+        # Show only products that currently have a valid, enabled demo.
+        try:
+            products = await list_enabled_products()
+        except RuntimeError:
+            products = []
+        from database.catalog import has_valid_enabled_demo
+        demo_products = [p for p in products if has_valid_enabled_demo(p)]
+
+        if not demo_products:
+            await edit_menu_message(
+                message,
+                caption_or_text=(
+                    "<b>ᴀᴅᴅ ʙᴜᴛᴛᴏɴ — ᴘʀᴏᴅᴜᴄᴛ ᴅᴇᴍᴏ</b>\n\n"
+                    "<b>ɴᴏ ᴘʀᴏᴅᴜᴄᴛs ᴡɪᴛʜ ᴀɴ ᴇɴᴀʙʟᴇᴅ ᴅᴇᴍᴏ ꜰᴏᴜɴᴅ.</b>"
+                ),
+                keyboard=InlineKeyboardMarkup([[_CANCEL_BTN]]),
+            )
+            return
+
+        rows = []
+        for p in demo_products[:20]:
+            rows.append([
+                InlineKeyboardButton(
+                    p["name"],
+                    callback_data=f"settings:stmgr:btn_demo_product:{p['code']}",
+                )
+            ])
+        rows.append([_CANCEL_BTN])
+        await edit_menu_message(
+            message,
+            caption_or_text="<b>ᴀᴅᴅ ʙᴜᴛᴛᴏɴ — ᴄʜᴏᴏsᴇ ᴘʀᴏᴅᴜᴄᴛ ᴅᴇᴍᴏ:</b>",
+            keyboard=InlineKeyboardMarkup(rows),
+        )
+
 
 @Client.on_callback_query(filters.regex(r"^settings:stmgr:btn_product:([a-f0-9]{6})$"))
 async def stmgr_btn_product_callback(client: Client, callback_query: CallbackQuery) -> None:
@@ -532,6 +568,35 @@ async def stmgr_btn_product_callback(client: Client, callback_query: CallbackQue
 
     try:
         await sm.add_button(label, sm.BTN_PRODUCT, target=product_code)
+    except (ValueError, RuntimeError) as exc:
+        await safe_answer_callback(callback_query, str(exc), show_alert=True)
+        return
+
+    await clear_session(user_id)
+    await safe_answer_callback(callback_query)
+    await render_home(message)
+
+
+@Client.on_callback_query(filters.regex(r"^settings:stmgr:btn_demo_product:([a-f0-9]{6})$"))
+async def stmgr_btn_demo_product_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    user_id = callback_query.from_user.id
+    session = await get_session(user_id)
+    if session is None or session.get("flow") != "add_start_btn":
+        await safe_answer_callback(callback_query, "sᴇssɪᴏɴ ᴇxᴘɪʀᴇᴅ.", show_alert=True)
+        return
+
+    product_code = callback_query.matches[0].group(1)
+    label = (session.get("data") or {}).get("label", "")
+
+    try:
+        await sm.add_button(label, sm.BTN_PRODUCT_DEMO, target=product_code)
     except (ValueError, RuntimeError) as exc:
         await safe_answer_callback(callback_query, str(exc), show_alert=True)
         return

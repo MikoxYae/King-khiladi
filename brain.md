@@ -191,7 +191,7 @@ Do not open a new HTTP session inside each payment check.
 - `users.py` — registration/profile data from `/start`, user count.
 - `admins.py` — dynamic admin repository and staff checks.
 - `settings.py` — singleton runtime settings: support, payment values, enabled flag.
-- `catalog.py` — products, plans, soft deletion, product-specific access channel.
+- `catalog.py` — products, plans, soft deletion, product-specific access channel, product-specific `demo` sub-document (text/URL demo CRUD + validation).
 - `orders.py` — order snapshots, payment state machine, polling/review fields, atomic claiming; also contains `list_orders_in_range`, `count_orders_in_range`, `total_amount_in_range`, `amount_breakdown_in_range`, `list_order_ids_in_range` for admin reporting.
 - `memberships.py` — active/lifetime checks, atomic activate-or-extend, user stats.
 - `sessions.py` — MongoDB-backed Settings FSM with TTL.
@@ -221,6 +221,7 @@ Do not open a new HTTP session inside each payment check.
 - `settings_admins.py` — add/list/remove admins.
 - `settings_premium.py` — product/plan creation, edit, toggle, soft delete.
 - `settings_channel.py` — per-product channel configure/test/remove.
+- `settings_demo.py` — **new (14 July 2026)**. Per-product Demo Manager: set text/instructions or link, edit button label, enable/disable, check demo, remove. Callback namespace: `settings:demo:*`. Shares `render_demo_content()` with the buyer-facing `buy:demo:*` handler so Check Demo and the real buyer output can never diverge.
 - `settings_support.py` — support contact.
 - `settings_payment.py` — UPI/payee/API key/merchant/payment toggle.
 - `settings_input.py` — central text router, `/cancel`, inline cancel. Also owns the separate `filters.photo` handler for Start Manager photo uploads (group 1).
@@ -262,6 +263,8 @@ Keep these namespaces stable unless migration/backward compatibility is handled.
 - `settings:*`
 - `settings:premium:*`
 - `settings:channel:*`
+- `settings:demo:*` ← added 14 July 2026 (Demo Manager UI)
+- `buy:demo:{product_code}` ← added 14 July 2026 (buyer text-demo preview)
 - `settings:admins:*`
 - `settings:payment:*`
 - `settings:support:*`
@@ -430,6 +433,37 @@ Configured through Settings and validated against Telegram. It includes:
 
 Channel input currently accepts a numeric `-100...` ID or a positive bare number that is converted to `-100...`. Usernames are intentionally rejected.
 
+### Product demo sub-document ← added 14 July 2026
+
+Optional `demo` field on a product, fully isolated per product (never shared
+or inferred across products):
+
+- `enabled` (bool)
+- `type` — `"text"` or `"url"` (`catalog.DEMO_TYPE_TEXT` / `catalog.DEMO_TYPE_URL`)
+- `content` — the instructions text, or the URL (`http://`, `https://`, or `tg://` deep link)
+- `button_text` — configurable inline-button label, defaults to `catalog.DEMO_DEFAULT_BUTTON_TEXT`
+- `updated_by` / `updated_at`
+
+`catalog.has_valid_enabled_demo(product)` is the single pure check for
+"does this already-fetched product doc have a usable demo" (enabled + valid
+type + non-empty content). It does **not** check the product's own
+`enabled`/`deleted` flags — callers (`plugins/buy.py`,
+`database/start_manager.py`) gate on those separately, mirroring the
+`access_channel` convention. Removing a demo only `$unset`s the `demo`
+field; the product, its plans, access channel, orders, memberships, and
+historical snapshots are untouched.
+
+Buyer flow: `plugins/buy.py::buy_product_callback` appends one Demo button
+row (URL demo → direct `url=` button; text demo → `buy:demo:{code}`
+callback) beneath the plan list, only when a valid enabled demo exists, and
+never an empty row otherwise.
+
+Start Manager: `database/start_manager.BTN_PRODUCT_DEMO` lets a Start button
+open a product's demo directly (URL or text), following the same
+availability-filtering pattern as `BTN_PRODUCT` in `get_effective_buttons()`
+— a disabled/removed demo or unavailable product safely omits the button at
+render time rather than rendering broken.
+
 ---
 
 ## 12. Channel access lifecycle
@@ -531,9 +565,12 @@ One active session per staff user. TTL is controlled by `ADMIN_SESSION_TTL_MINUT
 - `set_support_id`
 - `set_start_photo` ← added 14 July 2026 (text URL step; photo upload handled by separate `filters.photo` handler)
 - `set_start_message` ← added 14 July 2026
-- `add_start_btn` ← added 14 July 2026 (multi-step: label → type → URL/product)
+- `add_start_btn` ← added 14 July 2026 (multi-step: label → type → URL/product; type now also includes Product Demo)
 - `edit_start_btn_label` ← added 14 July 2026
 - `edit_start_btn_url` ← added 14 July 2026
+- `set_demo_text` ← added 14 July 2026 (Demo Manager)
+- `set_demo_url` ← added 14 July 2026 (Demo Manager)
+- `edit_demo_label` ← added 14 July 2026 (Demo Manager)
 
 When adding a new Settings input flow:
 
@@ -877,7 +914,16 @@ The bot currently supports:
 - owner recheck of eligible legacy failed orders;
 - **staff admin order-reporting commands `/id`, `/amount`, `/ord` (added 13 Jul 2026)**;
 - **repeat-purchase channel access fix: pre-delivery unban + stale-record reset (added 13 Jul 2026)**;
-- **Start Manager: fully dynamic `/start` photo/message/buttons configurable from Settings (added 14 Jul 2026)**.
+- **Start Manager: fully dynamic `/start` photo/message/buttons configurable from Settings (added 14 Jul 2026)**;
+- **per-product Demo Manager: text/instructions or link demo, two-column product controls, buyer-flow Demo button, Start Manager Product Demo shortcut (added 14 Jul 2026)**.
+
+### Key invariants added in the 14 Jul 2026 Demo Manager session
+
+- A product's `demo` sub-document is fully isolated: `catalog.set_product_demo`/`remove_product_demo` always scope by `_id` and never touch another product's fields.
+- `catalog.has_valid_enabled_demo(product)` only inspects the `demo` field itself; it is **not** a full availability check. Callers must still verify the product's own `enabled`/`deleted` state, exactly like the existing `access_channel` pattern.
+- `plugins/settings_demo.render_demo_content()` is the **single canonical renderer** for text-demo body content. Both the buyer `buy:demo:{code}` handler and the admin "Check Demo" action call it, so preview and live buyer output can never diverge.
+- Product detail keyboard (`settings_premium.build_product_detail_keyboard`) is now two columns (Rename|Enable-Disable, View Plans|Add Plan, Access Channel|Demo) plus two full-width rows (Remove Product, Back). Any new per-product action button should follow this row layout, not a new full-width row, unless there's an odd one out (which stays full-width at the end).
+- `database/start_manager.BTN_PRODUCT_DEMO` follows the exact `BTN_PRODUCT` availability-filtering shape in `get_effective_buttons()` — do not special-case it differently or a stale product/demo target would render a broken Start button.
 
 ### Key invariants added in the 14 Jul 2026 session
 
