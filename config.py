@@ -61,6 +61,12 @@ SETTINGS_PIC = (
     or START_PIC
 )
 
+# /buy command uses its own picture, falling back to START_PIC when unset.
+BUY_PIC = (
+    os.getenv("BUY_PIC", "").strip()
+    or START_PIC
+)
+
 SESSION_NAME = "MikoBot"
 COMMAND_PREFIXES = ["/", "!", "."]
 WORKERS = 50

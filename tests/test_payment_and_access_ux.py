@@ -23,6 +23,7 @@ from bson import ObjectId
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import RPCError
 
+import config
 from utils import format_ist
 from database import catalog
 from plugins.buy import (
@@ -451,22 +452,28 @@ class _FakeCommandMessage:
     def __init__(self):
         self.from_user = _FakeUser()
         self.replies: list[tuple[str, object]] = []
+        self.photo_replies: list[tuple[str, str, object]] = []
 
     async def reply_text(self, text, reply_markup=None):
         self.replies.append((text, reply_markup))
+
+    async def reply_photo(self, photo, caption=None, reply_markup=None):
+        self.photo_replies.append((photo, caption, reply_markup))
 
 
 @pytest.mark.asyncio
 async def test_buy_command_opens_product_selection_screen(mock_db):
     """``/buy`` must render the same product list as the ʙᴜʏ button, as a
-    fresh reply rather than an edit."""
+    fresh photo message (matching /start) rather than an edit."""
     await catalog.create_product("Course A", "ᴄᴏᴜʀsᴇ ᴀ", created_by=1)
     message = _FakeCommandMessage()
 
     await buy_command(client=None, message=message)
 
-    assert len(message.replies) == 1
-    text, keyboard = message.replies[0]
+    assert message.replies == []
+    assert len(message.photo_replies) == 1
+    photo, text, keyboard = message.photo_replies[0]
+    assert photo == config.BUY_PIC
     assert "ᴄʜᴏᴏsᴇ ᴀ ᴘʀᴏᴅᴜᴄᴛ" in text
     button_texts = [button.text for row in keyboard.inline_keyboard for button in row]
     assert "ᴄᴏᴜʀsᴇ ᴀ" in button_texts

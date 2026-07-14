@@ -58,7 +58,12 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 import config
 from database import catalog, orders, settings
 from database.admins import is_owner
-from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, safe_answer_callback
+from plugins._menu import (
+    MENU_UNAVAILABLE_ALERT_TEXT,
+    edit_menu_message,
+    safe_answer_callback,
+    send_menu_photo,
+)
 from services.payment_verification import evaluate_payment_evidence
 from services.premium_service import FulfillmentResult, fulfill_paid_order
 from services.qr_service import make_qr
@@ -232,9 +237,11 @@ async def buy_command(client: Client, message: Message) -> None:
         await message.reply_text(NO_PRODUCTS_ALERT_TEXT)
         return
 
-    await message.reply_text(
-        "<b>ᴄʜᴏᴏsᴇ ᴀ ᴘʀᴏᴅᴜᴄᴛ</b>",
-        reply_markup=await _build_buy_home_keyboard(products),
+    await send_menu_photo(
+        message,
+        photo=config.BUY_PIC,
+        caption="<b>ᴄʜᴏᴏsᴇ ᴀ ᴘʀᴏᴅᴜᴄᴛ</b>",
+        keyboard=await _build_buy_home_keyboard(products),
     )
 
 
