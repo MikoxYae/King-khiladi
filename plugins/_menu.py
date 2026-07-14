@@ -6,6 +6,8 @@ imported by the plugin files below, not a plugin itself. Pyrogram's plugin
 loader simply finds nothing to register here, which is harmless.
 """
 
+from __future__ import annotations
+
 import logging
 
 from pyrogram.errors import MessageNotModified, RPCError

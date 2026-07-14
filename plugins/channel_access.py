@@ -18,6 +18,8 @@ Security rules:
 - Wrong-user join requests are silently declined and marked suspicious.
 """
 
+from __future__ import annotations
+
 import logging
 from typing import Any
 

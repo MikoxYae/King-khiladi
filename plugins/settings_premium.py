@@ -1,5 +1,7 @@
 """Settings > Premium: manage the product/plan catalog shown on Buy."""
 
+from __future__ import annotations
+
 from bson import ObjectId
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
