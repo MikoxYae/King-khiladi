@@ -24,12 +24,15 @@ from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import RPCError
 
 from utils import format_ist
+from database import catalog
 from plugins.buy import (
+    NO_PRODUCTS_ALERT_TEXT,
     _build_activated_caption,
     _build_qr_caption,
     _build_qr_keyboard,
     _build_verified_keyboard,
     _finalize_terminal_ui,
+    buy_command,
 )
 from services.premium_service import FulfillmentResult
 
@@ -432,6 +435,51 @@ async def test_manual_check_expiry_deletes_qr_and_sends_start_again_message():
     user_id, text = client.sent_messages[0]
     assert user_id == 777
     assert "/start" in text
+
+
+# ---------------------------------------------------------------------------
+# /buy command (opens the same product-selection screen as the ʙᴜʏ button)
+# ---------------------------------------------------------------------------
+
+class _FakeUser:
+    id = 555
+
+
+class _FakeCommandMessage:
+    """Minimal stand-in for a Pyrogram ``Message`` used by ``buy_command``."""
+
+    def __init__(self):
+        self.from_user = _FakeUser()
+        self.replies: list[tuple[str, object]] = []
+
+    async def reply_text(self, text, reply_markup=None):
+        self.replies.append((text, reply_markup))
+
+
+@pytest.mark.asyncio
+async def test_buy_command_opens_product_selection_screen(mock_db):
+    """``/buy`` must render the same product list as the ʙᴜʏ button, as a
+    fresh reply rather than an edit."""
+    await catalog.create_product("Course A", "ᴄᴏᴜʀsᴇ ᴀ", created_by=1)
+    message = _FakeCommandMessage()
+
+    await buy_command(client=None, message=message)
+
+    assert len(message.replies) == 1
+    text, keyboard = message.replies[0]
+    assert "ᴄʜᴏᴏsᴇ ᴀ ᴘʀᴏᴅᴜᴄᴛ" in text
+    button_texts = [button.text for row in keyboard.inline_keyboard for button in row]
+    assert "ᴄᴏᴜʀsᴇ ᴀ" in button_texts
+
+
+@pytest.mark.asyncio
+async def test_buy_command_with_no_products_sends_alert_text(mock_db):
+    """No enabled products -> a plain text alert, not a broken/empty menu."""
+    message = _FakeCommandMessage()
+
+    await buy_command(client=None, message=message)
+
+    assert message.replies == [(NO_PRODUCTS_ALERT_TEXT, None)]
 
 
 # ---------------------------------------------------------------------------

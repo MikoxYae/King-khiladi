@@ -186,6 +186,15 @@ async def _guarded(callback_query: CallbackQuery) -> bool:
     return True
 
 
+async def _build_buy_home_keyboard(products: list[dict]) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(product["button_text"], callback_data=f"buy:product:{product['code']}")]
+        for product in products
+    ]
+    rows.append([InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="back_start")])
+    return InlineKeyboardMarkup(rows)
+
+
 @Client.on_callback_query(filters.regex("^buy:home$"))
 async def buy_home_callback(client: Client, callback_query: CallbackQuery) -> None:
     if not await _guarded(callback_query):
@@ -196,17 +205,36 @@ async def buy_home_callback(client: Client, callback_query: CallbackQuery) -> No
         await safe_answer_callback(callback_query, NO_PRODUCTS_ALERT_TEXT, show_alert=True)
         return
 
-    rows = [
-        [InlineKeyboardButton(product["button_text"], callback_data=f"buy:product:{product['code']}")]
-        for product in products
-    ]
-    rows.append([InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="back_start")])
-
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         callback_query.message,
         caption_or_text="<b>ᴄʜᴏᴏsᴇ ᴀ ᴘʀᴏᴅᴜᴄᴛ</b>",
-        keyboard=InlineKeyboardMarkup(rows),
+        keyboard=await _build_buy_home_keyboard(products),
+    )
+
+
+@Client.on_message(
+    filters.private & filters.command(["buy"], prefixes=config.COMMAND_PREFIXES),
+)
+async def buy_command(client: Client, message: Message) -> None:
+    """``/buy`` opens the same product-selection screen as the ʙᴜʏ button,
+    as a fresh message rather than an edit (there is no prior menu message
+    to edit when the buyer types the command directly)."""
+    if message.from_user is None:
+        return
+
+    if is_maintenance_blocked(message.from_user.id):
+        await message.reply_text(config.MAINTENANCE_TEXT)
+        return
+
+    products = await catalog.list_enabled_products()
+    if not products:
+        await message.reply_text(NO_PRODUCTS_ALERT_TEXT)
+        return
+
+    await message.reply_text(
+        "<b>ᴄʜᴏᴏsᴇ ᴀ ᴘʀᴏᴅᴜᴄᴛ</b>",
+        reply_markup=await _build_buy_home_keyboard(products),
     )
 
 

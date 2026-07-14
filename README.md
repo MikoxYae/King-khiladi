@@ -180,6 +180,7 @@ Detach with `Ctrl+A` then `D`. Reattach later with `screen -r miko-bot`.
 ## Available commands
 
 - `/start` - opens the dynamic start menu (see Start Manager below); shows a Buy button (and a Settings button for staff)
+- `/buy` - opens the same product-selection screen as the Buy button directly, as a fresh message (useful when a buyer wants to start a purchase without going through `/start`)
 - `/help` - opens the help menu
 - `/settings` - opens the admin settings panel (owner/admins only)
 - `/cancel` - cancels any in-progress settings text-input flow
