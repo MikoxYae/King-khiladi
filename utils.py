@@ -131,6 +131,55 @@ def parse_positive_user_id(value: str) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
+# Manual premium grant duration parsing (staff /addpremium)
+# ---------------------------------------------------------------------------
+
+_MANUAL_DURATION_RE = re.compile(r"^(\d{1,4})([dwmy])$")
+_MANUAL_DURATION_DAY_MULTIPLIERS = {"d": 1, "w": 7, "m": 30, "y": 365}
+_MANUAL_DURATION_MAX_DAYS = 3650 * 10  # sanity cap: 100 years
+
+
+def parse_manual_duration(value: str) -> Optional[tuple[Optional[int], bool]]:
+    """Parse a staff-supplied manual-grant duration string.
+
+    Accepts ``"lifetime"`` (case-insensitive) or ``"<N><unit>"`` where
+    ``unit`` is one of ``d`` (days) / ``w`` (weeks, ×7) / ``m`` (months,
+    ×30) / ``y`` (years, ×365) and ``N`` is a positive integer, e.g.
+    ``"30d"``, ``"2w"``, ``"6m"``, ``"1y"``.
+
+    Returns ``(duration_days, is_lifetime)`` where ``duration_days`` is
+    ``None`` when ``is_lifetime`` is ``True``. Returns ``None`` when the
+    input matches neither accepted form, is non-positive, or exceeds a
+    100-year sanity cap.
+    """
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned == "lifetime":
+        return None, True
+
+    match = _MANUAL_DURATION_RE.match(cleaned)
+    if not match:
+        return None
+
+    amount = int(match.group(1))
+    if amount <= 0:
+        return None
+    unit = match.group(2)
+    days = amount * _MANUAL_DURATION_DAY_MULTIPLIERS[unit]
+    if days <= 0 or days > _MANUAL_DURATION_MAX_DAYS:
+        return None
+    return days, False
+
+
+def format_manual_duration_label(duration_days: Optional[int], is_lifetime: bool) -> str:
+    """Human-readable label for a parsed manual-grant duration."""
+    if is_lifetime:
+        return "Lifetime"
+    return f"{duration_days} day(s)"
+
+
+# ---------------------------------------------------------------------------
 # Timezone display helper
 # ---------------------------------------------------------------------------
 

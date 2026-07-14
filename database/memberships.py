@@ -220,6 +220,169 @@ async def activate_or_extend(
     return result
 
 
+# ---------------------------------------------------------------------------
+# Manual staff grants/removals (PART 2 — /addpremium, /removepremium)
+# ---------------------------------------------------------------------------
+#
+# These reuse ``activate_or_extend``'s atomic pipeline (never downgrading an
+# existing lifetime membership, stacking timed extensions from the current
+# expiry) by passing a synthetic ``manual:<action_id>`` order_id -- no
+# document is ever written to the `orders` collection for a manual grant,
+# and payment verification/fulfillment paths are never touched.
+
+
+async def add_manual_grant(
+    *,
+    user_id: int,
+    product: dict[str, Any],
+    duration_days: Optional[int],
+    is_lifetime: bool,
+    action_id: str,
+    added_by: int,
+) -> dict[str, Any]:
+    """Atomically activate or extend a membership as a manual staff grant.
+
+    Idempotent on ``action_id``: replaying the same action_id (e.g. a
+    stale/duplicated Confirm callback) leaves the membership fields
+    untouched, matching ``activate_or_extend``'s own idempotency guarantee
+    (its ``order_id`` is namespaced as ``manual:<action_id>``).
+    """
+    plan: dict[str, Any] = {
+        "_id": ObjectId(),
+        "code": "MANUAL",
+        "name": "Lifetime (manual)" if is_lifetime else f"{duration_days}d (manual)",
+        "is_lifetime": is_lifetime,
+        "duration_days": duration_days or 0,
+    }
+    manual_order_id = f"manual:{action_id}"
+    membership = await activate_or_extend(
+        user_id=user_id, product=product, plan=plan, order_id=manual_order_id
+    )
+
+    now = datetime.now(timezone.utc)
+    already_recorded = {"$in": [action_id, {"$ifNull": ["$manual_grant_ids", []]}]}
+    try:
+        result = await _memberships().find_one_and_update(
+            {"user_id": user_id, "product_id": product["_id"]},
+            [
+                {
+                    "$set": {
+                        "manual_grant_ids": {
+                            "$cond": {
+                                "if": already_recorded,
+                                "then": "$manual_grant_ids",
+                                "else": {
+                                    "$concatArrays": [
+                                        {"$ifNull": ["$manual_grant_ids", []]},
+                                        [action_id],
+                                    ]
+                                },
+                            }
+                        },
+                        "last_manual_added_by": {
+                            "$cond": {
+                                "if": already_recorded,
+                                "then": {"$ifNull": ["$last_manual_added_by", {"$literal": added_by}]},
+                                "else": {"$literal": added_by},
+                            }
+                        },
+                        "last_manual_added_at": {
+                            "$cond": {
+                                "if": already_recorded,
+                                "then": {"$ifNull": ["$last_manual_added_at", {"$literal": now}]},
+                                "else": {"$literal": now},
+                            }
+                        },
+                    }
+                }
+            ],
+            return_document=ReturnDocument.AFTER,
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to record manual grant audit fields.") from error
+    return result if result is not None else membership
+
+
+async def remove_manual_grant(
+    *,
+    user_id: int,
+    product_id: ObjectId,
+    action_id: str,
+    removed_by: int,
+) -> Optional[dict[str, Any]]:
+    """Atomically deactivate an active membership as a manual staff removal.
+
+    Only matches a currently-``active`` membership. A replayed call after
+    the membership was already removed will not match the filter and
+    returns ``None`` -- callers must treat that as 'already processed',
+    never as an error, to keep double-clicked/stale Confirm idempotent.
+    """
+    now = datetime.now(timezone.utc)
+    already_recorded = {"$in": [action_id, {"$ifNull": ["$manual_removal_ids", []]}]}
+    pipeline = [
+        {
+            "$set": {
+                "status": "removed",
+                "is_lifetime": False,
+                "expires_at": {"$literal": now},
+                "manual_removal_ids": {
+                    "$cond": {
+                        "if": already_recorded,
+                        "then": "$manual_removal_ids",
+                        "else": {
+                            "$concatArrays": [
+                                {"$ifNull": ["$manual_removal_ids", []]},
+                                [action_id],
+                            ]
+                        },
+                    }
+                },
+                "last_manual_removed_by": {"$literal": removed_by},
+                "last_manual_removed_at": {"$literal": now},
+                "updated_at": {"$literal": now},
+            }
+        }
+    ]
+    try:
+        return await _memberships().find_one_and_update(
+            {"user_id": user_id, "product_id": product_id, "status": "active"},
+            pipeline,
+            return_document=ReturnDocument.AFTER,
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to remove manual membership grant.") from error
+
+
+def _active_membership_query(now: Optional[datetime] = None) -> dict[str, Any]:
+    now = now or datetime.now(timezone.utc)
+    return {"status": "active", "$or": [{"is_lifetime": True}, {"expires_at": {"$gt": now}}]}
+
+
+async def list_active_memberships_paginated(
+    *, skip: int = 0, limit: int = 8
+) -> list[dict[str, Any]]:
+    """Paginated list of currently-active memberships, newest-updated first
+    (used by the staff-only ``/premiumlist`` report)."""
+    try:
+        cursor = (
+            _memberships()
+            .find(_active_membership_query())
+            .sort([("updated_at", -1), ("_id", -1)])
+            .skip(skip)
+            .limit(limit)
+        )
+        return await cursor.to_list(length=limit)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list active memberships.") from error
+
+
+async def count_active_memberships() -> int:
+    try:
+        return await _memberships().count_documents(_active_membership_query())
+    except PyMongoError as error:
+        raise RuntimeError("Failed to count active memberships.") from error
+
+
 async def get_active_membership_user_count() -> int:
     """Distinct users with at least one currently active (lifetime or
     non-expired) membership."""

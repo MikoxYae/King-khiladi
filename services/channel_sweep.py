@@ -184,108 +184,17 @@ class ChannelAccessSweep:
 
     async def _revoke_channel_access(self, record: dict[str, Any]) -> None:
         """Ban+unban the user, revoke the invite link, update the message,
-        mark the record revoked, and archive to history."""
-        access_id: str = record["access_id"]
-        user_id: int = record["user_id"]
-        channel_id: int = record["channel_id"]
+        mark the record revoked, and archive to history.
 
-        await ca._update(access_id, {"status": "revocation_pending"})
-
-        # 1. Ban then unban (removes user and allows rejoining later).
-        try:
-            await self._client.ban_chat_member(channel_id, user_id)
-        except UserNotParticipant:
-            pass  # already not a member
-        except (PeerIdInvalid, ChatAdminRequired) as exc:
-            await ca.mark_permission_error(access_id, reason=type(exc).__name__)
-            log.warning(
-                "channel_sweep: cannot remove user %s from channel %s (%s); "
-                "marked permission_error.",
-                _mask_uid(user_id),
-                channel_id,
-                type(exc).__name__,
-            )
-            return
-        except FloodWait as fw:
-            log.warning(
-                "channel_sweep: FloodWait %ss banning user %s.",
-                fw.value,
-                _mask_uid(user_id),
-            )
-            import asyncio as _asyncio
-            await _asyncio.sleep(min(fw.value, 60))
-            try:
-                await self._client.ban_chat_member(channel_id, user_id)
-            except (RPCError, ValueError, TypeError, OSError):
-                pass
-        except (RPCError, ValueError, TypeError, OSError):
-            pass  # already removed or inaccessible — continue cleanup
-
-        try:
-            await self._client.unban_chat_member(channel_id, user_id)
-        except (RPCError, ValueError, TypeError, OSError):
-            pass  # best-effort
-
-        # 2. Revoke the invite link.
-        invite_link: Optional[str] = record.get("invite_link")
-        if invite_link:
-            try:
-                await self._client.revoke_chat_invite_link(channel_id, invite_link)
-            except (InviteHashExpired, InviteHashInvalid):
-                pass  # already expired/revoked
-            except (RPCError, ValueError, TypeError, OSError):
-                pass  # best-effort
-
-        # 3. Decline any pending join request.
-        try:
-            await self._client.decline_chat_join_request(channel_id, user_id)
-        except (RPCError, ValueError, TypeError, OSError):
-            pass  # best-effort; no pending request is fine
-
-        # 4. Edit the original access message to the expired notice.
-        await self._edit_expired_message(record)
-
-        # 5. Mark revoked and archive.
-        await ca.mark_revoked(access_id)
-        try:
-            await ca.archive_to_history(record)
-        except Exception:  # noqa: BLE001
-            pass
-
-        log.info(
-            "channel_sweep: access %s revoked for user %s (channel %s).",
-            _mask_aid(access_id),
-            _mask_uid(user_id),
-            channel_id,
-        )
+        Delegates to the module-level ``revoke_channel_access_record`` so
+        the expiry sweep and manual staff removal (``/removepremium``)
+        always execute the exact same removal sequence.
+        """
+        await revoke_channel_access_record(self._client, record)
 
     async def _edit_expired_message(self, record: dict[str, Any]) -> None:
         """Best-effort: edit the user's access message to an expiry notice."""
-        chat_id: Optional[int] = record.get("access_message_chat_id")
-        message_id: Optional[int] = record.get("access_message_id")
-        if not chat_id or not message_id:
-            return
-
-        settings_doc = await _settings_db.get_settings()
-        support_url = _settings_db.build_support_url(settings_doc)
-        text = (
-            "<b>ᴘʀᴇᴍɪᴜᴍ ᴇxᴘɪʀᴇᴅ</b>\n\n"
-            f"<b>Product:</b> {safe_text(record.get('product_name', ''))}\n\n"
-            "Your channel access has expired."
-        )
-        buttons: list[list[InlineKeyboardButton]] = []
-        if support_url:
-            buttons.append([InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", url=support_url)])
-
-        try:
-            await self._client.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=text,
-                reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
-            )
-        except (RPCError, ValueError, TypeError, OSError):
-            pass  # best-effort
+        await _edit_expired_message(self._client, record)
 
     # ------------------------------------------------------------------
     # Delivery retry
@@ -346,6 +255,122 @@ class ChannelAccessSweep:
             settings_doc=settings_doc,
             order_id=record.get("cycle_order_id"),
         )
+
+
+# ---------------------------------------------------------------------------
+# Shared channel-access removal sequence
+# ---------------------------------------------------------------------------
+#
+# Module-level so both the expiry sweep (``ChannelAccessSweep._revoke_channel_access``)
+# and manual staff removal (``plugins/premium_manual.py``'s ``/removepremium``)
+# call the exact same ban/unban/revoke/decline/archive sequence instead of
+# duplicating-and-drifting into two slightly different implementations.
+
+
+async def revoke_channel_access_record(client: Client, record: dict[str, Any]) -> None:
+    """Ban+unban the user, revoke the invite link, update the message,
+    mark the record revoked, and archive to history."""
+    access_id: str = record["access_id"]
+    user_id: int = record["user_id"]
+    channel_id: int = record["channel_id"]
+
+    await ca._update(access_id, {"status": "revocation_pending"})
+
+    # 1. Ban then unban (removes user and allows rejoining later).
+    try:
+        await client.ban_chat_member(channel_id, user_id)
+    except UserNotParticipant:
+        pass  # already not a member
+    except (PeerIdInvalid, ChatAdminRequired) as exc:
+        await ca.mark_permission_error(access_id, reason=type(exc).__name__)
+        log.warning(
+            "channel_sweep: cannot remove user %s from channel %s (%s); "
+            "marked permission_error.",
+            _mask_uid(user_id),
+            channel_id,
+            type(exc).__name__,
+        )
+        return
+    except FloodWait as fw:
+        log.warning(
+            "channel_sweep: FloodWait %ss banning user %s.",
+            fw.value,
+            _mask_uid(user_id),
+        )
+        await asyncio.sleep(min(fw.value, 60))
+        try:
+            await client.ban_chat_member(channel_id, user_id)
+        except (RPCError, ValueError, TypeError, OSError):
+            pass
+    except (RPCError, ValueError, TypeError, OSError):
+        pass  # already removed or inaccessible — continue cleanup
+
+    try:
+        await client.unban_chat_member(channel_id, user_id)
+    except (RPCError, ValueError, TypeError, OSError):
+        pass  # best-effort
+
+    # 2. Revoke the invite link.
+    invite_link: Optional[str] = record.get("invite_link")
+    if invite_link:
+        try:
+            await client.revoke_chat_invite_link(channel_id, invite_link)
+        except (InviteHashExpired, InviteHashInvalid):
+            pass  # already expired/revoked
+        except (RPCError, ValueError, TypeError, OSError):
+            pass  # best-effort
+
+    # 3. Decline any pending join request.
+    try:
+        await client.decline_chat_join_request(channel_id, user_id)
+    except (RPCError, ValueError, TypeError, OSError):
+        pass  # best-effort; no pending request is fine
+
+    # 4. Edit the original access message to the expired notice.
+    await _edit_expired_message(client, record)
+
+    # 5. Mark revoked and archive.
+    await ca.mark_revoked(access_id)
+    try:
+        await ca.archive_to_history(record)
+    except Exception:  # noqa: BLE001
+        pass
+
+    log.info(
+        "channel_sweep: access %s revoked for user %s (channel %s).",
+        _mask_aid(access_id),
+        _mask_uid(user_id),
+        channel_id,
+    )
+
+
+async def _edit_expired_message(client: Client, record: dict[str, Any]) -> None:
+    """Best-effort: edit the user's access message to an expiry notice."""
+    chat_id: Optional[int] = record.get("access_message_chat_id")
+    message_id: Optional[int] = record.get("access_message_id")
+    if not chat_id or not message_id:
+        return
+
+    settings_doc = await _settings_db.get_settings()
+    support_url = _settings_db.build_support_url(settings_doc)
+    text = (
+        "<b>ᴘʀᴇᴍɪᴜᴍ ᴇxᴘɪʀᴇᴅ</b>\n\n"
+        f"<b>Product:</b> {safe_text(record.get('product_name', ''))}\n\n"
+        "Your channel access has expired."
+    )
+    buttons: list[list[InlineKeyboardButton]] = []
+    if support_url:
+        buttons.append([InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", url=support_url)])
+
+    try:
+        await client.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+        )
+    except (RPCError, ValueError, TypeError, OSError):
+        pass  # best-effort
 
 
 # ---------------------------------------------------------------------------

@@ -42,6 +42,7 @@ import config
 from database.admins import is_owner, is_staff
 from database.sessions import clear_session, get_session
 from plugins import (
+    premium_manual,
     settings_admins,
     settings_channel,
     settings_demo,
@@ -116,6 +117,12 @@ _FLOW_HANDLERS = {
     "add_start_btn": _stmgr_add_btn,
     "edit_start_btn_label": _stmgr_edit_btn_label,
     "edit_start_btn_url": _stmgr_edit_btn_url,
+    # Manual premium management (/addpremium, /removepremium) -- standalone
+    # commands, not launched from the Settings menu, so their own module
+    # dispatches on `session["step"]` internally rather than one flow name
+    # per step.
+    "addpremium": premium_manual.handle_addpremium_text_input,
+    "removepremium": premium_manual.handle_removepremium_text_input,
 }
 
 
@@ -267,6 +274,16 @@ async def _render_return_view(
             else:
                 text, keyboard = await settings_demo.build_demo_screen(product)
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
+
+        elif return_view == "premium_manual_cancel":
+            # /addpremium and /removepremium are standalone commands (not
+            # launched from the Settings menu) -- cancelling one has no
+            # parent Settings screen to return to, so it just confirms.
+            await edit_menu_message(
+                message_to_edit,
+                caption_or_text="<b>ᴄᴀɴᴄᴇʟʟᴇᴅ.</b>",
+                keyboard=InlineKeyboardMarkup([]),
+            )
 
         elif return_view.startswith("plan:"):
             plan_code = return_view[len("plan:"):]
