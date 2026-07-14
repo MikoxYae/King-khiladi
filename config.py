@@ -37,10 +37,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "8577651091:AAEGxyt2yLfFhFy94WeUYDs6nR-6yGCSQ
 
 OWNER_ID = get_int_env("OWNER_ID", 8539278569)
 
-MONGO_URL = os.getenv("MONGO_URL", "mongodb+srv://Payal:Aloksingh@payal.jv2kwch.mongodb.net/?appName=Payal").strip()
+MONGO_URL = os.getenv("MONGO_URL", "mongodb+srv://President:Aloksingh@cluster0.1uimz83.mongodb.net/?appName=Cluster0").strip()
 DATABASE_NAME = os.getenv(
     "DATABASE_NAME",
-    "MikoClientBot",
+    "President",
 ).strip() or "MikoClientBot"
 
 LOG_CHANNEL = get_int_env("LOG_CHANNEL", "-1004441544932")
