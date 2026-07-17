@@ -358,7 +358,19 @@ class PaymentApiClient:
             params["merchant"] = merchant
 
         try:
-            async with self._session.get(url, params=params) as response:
+            # Sellgram originally exposed this as GET. Their support later
+            # requested a request-method update without publishing a complete
+            # contract. Use GET first (documented route), then automatically
+            # retry with POST on method/validation responses. POST includes the
+            # same values in both query params and a form body for compatibility
+            # with either gateway style. Status checks are read-only, so this
+            # fallback cannot create or charge an order.
+            response = await self._session.get(url, params=params)
+            if response.status in {400, 405, 415, 422}:
+                response.release()
+                response = await self._session.post(url, params=params, data=params)
+
+            async with response:
                 if response.status == 404:
                     return PaymentStatusResult(outcome="not_found", error_type="http_404")
 

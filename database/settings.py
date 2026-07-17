@@ -13,17 +13,20 @@ from database.db import get_collection
 
 _SETTINGS_ID = "global"
 
+SELLGRAM_UPI_ID = "paytm.s20gmbu@pty"
+SELLGRAM_MERCHANT = "6ZTV7M"
+
 _DEFAULTS: dict[str, Any] = {
     "_id": _SETTINGS_ID,
     "support_user_id": None,
     "support_username": None,
     "support_name": None,
-    "upi_id": None,
+    "upi_id": SELLGRAM_UPI_ID,
     "payee_name": None,
     "payment_api_key": None,
     # payment_merchant is optional -- only sent to the provider when configured.
     # Never shown to buyers; displayed masked in the Settings panel.
-    "payment_merchant": None,
+    "payment_merchant": SELLGRAM_MERCHANT,
     "payments_enabled": False,
     "updated_by": None,
     "updated_at": None,
@@ -69,6 +72,21 @@ async def update_settings(fields: dict[str, Any], *, updated_by: int) -> None:
         )
     except PyMongoError as error:
         raise RuntimeError("Failed to update settings in the database.") from error
+
+
+async def apply_sellgram_profile(*, updated_by: int) -> None:
+    """Apply the currently approved Sellgram UPI and merchant profile.
+
+    Only these two fields are changed. Existing API key, payee name, payment
+    enable state, users, plans and orders remain untouched.
+    """
+    await update_settings(
+        {
+            "upi_id": SELLGRAM_UPI_ID,
+            "payment_merchant": SELLGRAM_MERCHANT,
+        },
+        updated_by=updated_by,
+    )
 
 
 async def clear_support(*, updated_by: int) -> None:

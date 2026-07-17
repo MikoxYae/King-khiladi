@@ -5,7 +5,14 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 
 from database.catalog import count_enabled_plans, count_enabled_products
 from database.sessions import clear_session, start_session
-from database.settings import get_settings, is_payment_configured, update_settings
+from database.settings import (
+    SELLGRAM_MERCHANT,
+    SELLGRAM_UPI_ID,
+    apply_sellgram_profile,
+    get_settings,
+    is_payment_configured,
+    update_settings,
+)
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, require_staff_callback, safe_answer_callback
 from plugins._settings_flow import delete_user_input, edit_session_menu
 from utils import clean_display_text, mask_secret, mask_upi_id, safe_text
@@ -24,6 +31,7 @@ def get_payment_keyboard(*, payments_enabled: bool) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("sᴇᴛ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ", callback_data="settings:payment:set_payee")],
             [InlineKeyboardButton("sᴇᴛ ᴀᴘɪ ᴋᴇʏ", callback_data="settings:payment:set_key")],
             [InlineKeyboardButton("sᴇᴛ ᴍᴇʀᴄʜᴀɴᴛ", callback_data="settings:payment:set_merchant")],
+            [InlineKeyboardButton("ᴀᴘᴘʟʏ sᴇʟʟɢʀᴀᴍ ᴘʀᴏғɪʟᴇ", callback_data="settings:payment:apply_sellgram")],
             [InlineKeyboardButton(toggle_label, callback_data="settings:payment:toggle")],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:home")],
         ]
@@ -44,6 +52,7 @@ async def build_payment_caption() -> tuple[str, bool]:
         f"<b>ᴘᴀʏᴇᴇ ɴᴀᴍᴇ: {safe_text(current_settings.get('payee_name') or 'ɴᴏᴛ sᴇᴛ')}</b>",
         f"<b>ᴀᴘɪ ᴋᴇʏ: {safe_text(mask_secret(current_settings.get('payment_api_key')))}</b>",
         f"<b>ᴍᴇʀᴄʜᴀɴᴛ: {safe_text(merchant_display)}</b>",
+        "<b>ᴀᴘɪ ᴍᴇᴛʜᴏᴅ: ɢᴇᴛ + ᴀᴜᴛᴏ ᴘᴏsᴛ ғᴀʟʟʙᴀᴄᴋ</b>",
         f"<b>sᴛᴀᴛᴜs: {'ᴇɴᴀʙʟᴇᴅ' if payments_enabled else 'ᴅɪsᴀʙʟᴇᴅ'}</b>",
     ]
     if not configured:
@@ -136,6 +145,29 @@ async def settings_payment_set_merchant_callback(client: Client, callback_query:
             "<b>ᴛʜɪs ɪs ᴏᴘᴛɪᴏɴᴀʟ — ᴏɴʟʏ ᴄᴏɴғɪɢᴜʀᴇ ɪᴛ ɪғ ʏᴏᴜʀ ᴘʀᴏᴠɪᴅᴇʀ ʀᴇϙᴜɪʀᴇs ɪᴛ.</b>\n\n"
             "<b>ᴛʜɪs ᴍᴇssᴀɢᴇ ᴡɪʟʟ ɴᴏᴛ ʙᴇ ʟᴏɢɢᴇᴅ.</b>"
         ),
+    )
+
+
+@Client.on_callback_query(filters.regex("^settings:payment:apply_sellgram$"))
+async def settings_payment_apply_sellgram_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    await apply_sellgram_profile(updated_by=callback_query.from_user.id)
+    await safe_answer_callback(
+        callback_query,
+        f"Sellgram profile applied: {SELLGRAM_UPI_ID} / {SELLGRAM_MERCHANT}",
+        show_alert=True,
+    )
+    caption, payments_enabled = await build_payment_caption()
+    await edit_menu_message(
+        message,
+        caption_or_text=caption,
+        keyboard=get_payment_keyboard(payments_enabled=payments_enabled),
     )
 
 

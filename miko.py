@@ -21,6 +21,7 @@ from pyrogram.enums import ParseMode
 
 import config
 from database.db import close_database, connect_database
+from database.settings import apply_sellgram_profile
 from services.payment_api import PaymentApiClient
 from services.channel_sweep import ChannelAccessSweep
 from services.payment_monitor import PaymentMonitor, reconcile_unfulfilled_orders
@@ -79,6 +80,10 @@ class MikoBot(Client):
 
         # Open the shared HTTP session before the monitor starts. The session
         # is closed in stop() even if startup fails partway through.
+        # Keep the live Sellgram receiving profile synchronized with the
+        # provider-approved values before any new QR or status check is made.
+        await apply_sellgram_profile(updated_by=config.OWNER_ID)
+
         self.payment_api_client = PaymentApiClient()
         await self.payment_api_client.open()
 
