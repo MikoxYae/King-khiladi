@@ -18,6 +18,7 @@ from typing import Optional
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
+from pyrogram.errors import PeerIdInvalid, RPCError
 
 import config
 from database.db import close_database, connect_database
@@ -146,10 +147,23 @@ class MikoBot(Client):
         )
 
         try:
-            # The client already defaults to ParseMode.HTML; no explicit
-            # parse_mode is passed here.
-            await self.send_message(config.LOG_CHANNEL, text)
-        except Exception as error:  # noqa: BLE001 - fully optional, best-effort only
+            # Resolve the configured peer first.  This refreshes Pyrogram's
+            # peer cache and avoids a false PeerIdInvalid when the bot has
+            # access to the channel but the peer was not cached yet.
+            chat = await self.get_chat(config.LOG_CHANNEL)
+            await self.send_message(chat.id, text)
+        except PeerIdInvalid:
+            # LOG_CHANNEL is optional.  A stale/wrong/inaccessible test ID
+            # must never affect startup or produce a scary runtime warning.
+            log.info(
+                "Startup log skipped: LOG_CHANNEL is not accessible to the bot."
+            )
+        except RPCError as error:
+            log.warning(
+                "Could not send the optional startup log (%s).",
+                type(error).__name__,
+            )
+        except (ValueError, TypeError, OSError) as error:
             log.warning(
                 "Could not send the optional startup log (%s).",
                 type(error).__name__,
