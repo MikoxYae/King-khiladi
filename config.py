@@ -33,9 +33,9 @@ def get_int_env(name: str, default: int = 0) -> int:
 
 API_ID = get_int_env("API_ID", 32947515)
 API_HASH = os.getenv("API_HASH", "cc73af06049861e86e404ddd1fc6da35").strip()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8344259766:AAGoVsZAJKoDrTtXUKP8soPe3Rfp3_NkcO4").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8857591878:AAGaHm7aIhcBU5HFCzP_lfHlArT_qYgCBrw").strip()
 
-OWNER_ID = get_int_env("OWNER_ID", 6164107904)
+OWNER_ID = get_int_env("OWNER_ID", 5722895939)
 
 MONGO_URL = os.getenv("MONGO_URL", "mongodb+srv://President2:Aloksingh@cluster0.e5lyefu.mongodb.net/?appName=Cluster0").strip()
 DATABASE_NAME = os.getenv(
