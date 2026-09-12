@@ -237,4 +237,3 @@ async def handle_set_api_key_input(client: Client, message: Message, session: di
         keyboard=get_payment_keyboard(payments_enabled=payments_enabled),
         fallback_user_id=message.from_user.id,
     )
-

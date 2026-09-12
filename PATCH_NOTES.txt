@@ -1,9 +1,0 @@
-VC Gateway URL hotfix
-=====================
-
-- config.py is NOT included and is NOT modified.
-- Fixes: AttributeError: module 'config' has no attribute 'VC_GATEWAY_API_URL'
-- services/payment_api.py now uses:
-    1) config.VC_GATEWAY_API_URL if your existing config defines it, otherwise
-    2) https://vcgatewaypro.com/payment_api.php
-- Existing API key and UPI ID continue to come from the bot's MongoDB/settings flow.
