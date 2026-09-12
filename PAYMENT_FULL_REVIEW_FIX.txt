@@ -1,0 +1,73 @@
+President2 - VC Gateway Full Payment Review Fix
+================================================
+
+ROOT CAUSE FOUND
+----------------
+The bot was querying VC Gateway automatically about 15 seconds after a QR/order
+was created, before the buyer had necessarily completed the UPI payment.
+
+The observed VC Gateway dashboard behavior shows that this early lookup can be
+recorded as a FAILED / ₹0.00 transaction for that order. Later, even when the
+same UPI order reference is actually paid successfully, the provider can keep
+returning the failed result.
+
+This also explains the earlier successful order: provider checks were broken by
+the missing VC_GATEWAY_API_URL at that time, so the first real provider lookup
+happened only after the UPI payment had already completed. That order became
+SUCCESS.
+
+NEW SAFE VERIFICATION POLICY
+----------------------------
+1. Creating a QR does NOT call VC Gateway in the background.
+2. The buyer completes the UPI payment first.
+3. The buyer taps "I HAVE PAID • VERIFY" for immediate verification.
+4. That action arms background retries for the order if VC Gateway is still
+   PENDING/NOT_FOUND/temporarily FAILED.
+5. If the buyer never taps the button, the bot performs one automatic provider
+   check at QR expiry. If the provider is still delayed, the existing review
+   recovery flow continues checking for the configured grace period.
+
+This prevents President2 itself from creating a premature FAILED/₹0 lookup
+before payment.
+
+OTHER PAYMENT FIXES INCLUDED
+----------------------------
+- GET request uses api_key + order_id + amount.
+- Historical orer_id compatibility is used only for INVALID/NOT_FOUND provider
+  responses, matching the reference Shortner-Limit flow.
+- No POST fallback.
+- Top-level SUCCESS is not overwritten by nested metadata status.
+- Exact order and amount checks are preserved.
+- Optional payment reference/UTR dedupe is preserved.
+- Paid claim remains atomic, preventing double activation.
+- Fulfillment remains idempotent and crash-recoverable.
+- UPI setting persists across restart; old Sellgram startup/profile overwrite
+  remains removed.
+- Sellgram/merchant controls remain removed from the live payment code.
+- config.py is NOT part of this patch and is not modified.
+
+FILES IN THIS CUMULATIVE PATCH
+------------------------------
+miko.py
+database/settings.py
+database/orders.py
+services/payment_api.py
+services/payment_monitor.py
+services/payment_verification.py
+services/qr_service.py
+plugins/buy.py
+plugins/settings_payment.py
+plugins/settings_input.py
+tests/test_vc_gateway.py
+tests/test_payment_check_policy.py
+
+VALIDATION
+----------
+python3 -m compileall -q .  -> PASS
+pytest -q                      -> 12 passed
+
+IMPORTANT FOR OLD FAILED ORDERS
+-------------------------------
+Orders which VC Gateway already recorded as FAILED/₹0 before this patch may
+remain provider-side failed. Do not make another payment just to test them.
+Use a NEW order after installing this patch. Pay first, then tap VERIFY.

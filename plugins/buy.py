@@ -3,8 +3,8 @@
 Manual payment check
 ---------------------
 The ``pay_check_callback`` invokes the payment provider using the same
-validation pipeline as the background monitor (amount, order-ID, reference
-reuse).  Rate-limiting via an atomic check lease prevents concurrent manual
+validation pipeline as the background monitor (amount + order-ID, with
+transaction-reference reuse protection whenever the gateway provides one).  Rate-limiting via an atomic check lease prevents concurrent manual
 + background checks on the same order.
 
 txn_failure policy
@@ -71,17 +71,23 @@ from utils import format_ist, html_to_plain_text, is_maintenance_blocked, mask_o
 
 log = logging.getLogger("miko")
 
+# Buyer explicitly pressed Verify: perform the first VC Gateway lookup now.
+# A just-completed UPI transfer can still take a few seconds to be indexed, so
+# non-paid responses stay recoverable and are retried quickly in background.
+_VC_RETRY_SECONDS = 15
+
 MAINTENANCE_ALERT_TEXT = html_to_plain_text(config.MAINTENANCE_TEXT)
 NO_PRODUCTS_ALERT_TEXT = "ɴᴏ ᴘʀᴏᴅᴜᴄᴛs ᴀʀᴇ ᴀᴠᴀɪʟᴀʙʟᴇ ʀɪɢʜᴛ ɴᴏᴡ."
 NO_PLANS_ALERT_TEXT = "ɴᴏ ᴘʟᴀɴs ᴀʀᴇ ᴀᴠᴀɪʟᴀʙʟᴇ ғᴏʀ ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ʀɪɢʜᴛ ɴᴏᴡ."
 PAYMENTS_DISABLED_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛs ᴀʀᴇ ᴄᴜʀʀᴇɴᴛʟʏ ᴜɴᴀᴠᴀɪʟᴀʙʟᴇ. ᴘʟᴇᴀsᴇ ᴛʀʏ ᴀɢᴀɪɴ ʟᴀᴛᴇʀ."
 NOT_FOUND_ALERT_TEXT = "ᴛʜɪs ɪᴛᴇᴍ ɪs ɴᴏ ʟᴏɴɢᴇʀ ᴀᴠᴀɪʟᴀʙʟᴇ."
-ORDER_STILL_PENDING_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ɴᴏᴛ ᴅᴇᴛᴇᴄᴛᴇᴅ ʏᴇᴛ. ᴘʟᴇᴀsᴇ ᴡᴀɪᴛ ᴀ ᴍᴏᴍᴇɴᴛ ᴀɴᴅ ᴛʀʏ ᴀɢᴀɪɴ."
+ORDER_STILL_PENDING_ALERT_TEXT = "ɢᴀᴛᴇᴡᴀʏ ʜᴀs ɴᴏᴛ ᴄᴏɴғɪʀᴍᴇᴅ ɪᴛ ʏᴇᴛ. ɪғ ʏᴏᴜ ᴀʟʀᴇᴀᴅʏ ᴘᴀɪᴅ, ᴅᴏ ɴᴏᴛ ᴘᴀʏ ᴀɢᴀɪɴ. ᴀᴜᴛᴏ-ᴄʜᴇᴄᴋ ɪs ᴄᴏɴᴛɪɴᴜɪɴɢ."
+ORDER_CHECK_QUEUED_ALERT_TEXT = "ᴀ ʀᴇᴄʜᴇᴄᴋ ɪs ᴀʟʀᴇᴀᴅʏ sᴄʜᴇᴅᴜʟᴇᴅ. ɪғ ʏᴏᴜ ᴀʟʀᴇᴀᴅʏ ᴘᴀɪᴅ, ᴅᴏ ɴᴏᴛ ᴘᴀʏ ᴀɢᴀɪɴ."
 ORDER_ALREADY_PAID_ALERT_TEXT = "ᴛʜɪs ᴏʀᴅᴇʀ ɪs ᴀʟʀᴇᴀᴅʏ ᴘᴀɪᴅ."
 ORDER_EXPIRED_ALERT_TEXT = "ᴛʜɪs ᴏʀᴅᴇʀ ʜᴀs ᴇxᴘɪʀᴇᴅ. ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ."
-CHECK_RATE_LIMITED_ALERT_TEXT = "ᴘʟᴇᴀsᴇ ᴡᴀɪᴛ ᴀ ᴍᴏᴍᴇɴᴛ ʙᴇғᴏʀᴇ ᴄʜᴇᴄᴋɪɴɢ ᴀɢᴀɪɴ."
+CHECK_RATE_LIMITED_ALERT_TEXT = "ᴀɴ ᴀᴜᴛᴏᴍᴀᴛɪᴄ ᴄʜᴇᴄᴋ ɪs ᴀʟʀᴇᴀᴅʏ ʀᴜɴɴɪɴɢ. ᴡᴀɪᴛ ᴀ ᴍᴏᴍᴇɴᴛ; ᴅᴏ ɴᴏᴛ ᴘᴀʏ ᴀɢᴀɪɴ."
 ORDER_FAILED_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ᴡᴀs ɴᴏᴛ ᴄᴏᴍᴘʟᴇᴛᴇᴅ. ᴘʟᴇᴀsᴇ sᴛᴀʀᴛ ᴀ ɴᴇᴡ ᴏʀᴅᴇʀ."
-ORDER_UNDER_REVIEW_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ɴᴏᴛ ᴅᴇᴛᴇᴄᴛᴇᴅ ʏᴇᴛ. ᴏᴜʀ ᴛᴇᴀᴍ ɪs ʀᴇᴠɪᴇᴡɪɴɢ ʏᴏᴜʀ ᴏʀᴅᴇʀ."
+ORDER_UNDER_REVIEW_ALERT_TEXT = "ɢᴀᴛᴇᴡᴀʏ ᴄᴏɴғɪʀᴍᴀᴛɪᴏɴ ɪs ᴅᴇʟᴀʏᴇᴅ. ɪғ ʏᴏᴜ ᴀʟʀᴇᴀᴅʏ ᴘᴀɪᴅ, ᴅᴏ ɴᴏᴛ ᴘᴀʏ ᴀɢᴀɪɴ. ᴀᴜᴛᴏ-ᴄʜᴇᴄᴋ ɪs ᴄᴏɴᴛɪɴᴜɪɴɢ."
 ORDER_DISCREPANCY_ALERT_TEXT = "ᴘᴀʏᴍᴇɴᴛ ᴅɪsᴄʀᴇᴘᴀɴᴄʏ ᴅᴇᴛᴇᴄᴛᴇᴅ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ."
 ORDER_AMOUNT_MISMATCH_ALERT_TEXT = "ᴘᴀɪᴅ ᴀᴍᴏᴜɴᴛ ᴅᴏᴇs ɴᴏᴛ ᴍᴀᴛᴄʜ ᴏʀᴅᴇʀ. ᴘʟᴇᴀsᴇ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ."
 ORDER_REVIEW_EXPIRED_ALERT_TEXT = "ᴏᴜʀ ᴛᴇᴀᴍ ɪs ʜᴀɴᴅʟɪɴɢ ᴛʜɪs ᴏʀᴅᴇʀ ᴅɪʀᴇᴄᴛʟʏ. ɴᴏ ғᴜʀᴛʜᴇʀ ᴀᴜᴛᴏᴍᴀᴛɪᴄ ᴄʜᴇᴄᴋs ᴡɪʟʟ ʀᴜɴ."
@@ -399,7 +405,8 @@ def _build_qr_caption(order: dict) -> str:
 
     instruction_block = (
         "<b>sᴄᴀɴ ᴛʜᴇ QR ᴄᴏᴅᴇ ᴡɪᴛʜ ᴀɴʏ UPI ᴀᴘᴘ ᴛᴏ ᴘᴀʏ.</b>\n"
-        "<b>ᴛʜɪs ᴡɪʟʟ ʙᴇ ᴠᴇʀɪғɪᴇᴅ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ.</b>"
+        "<b>ᴀғᴛᴇʀ ᴘᴀʏᴍᴇɴᴛ, ᴛᴀᴘ CHECK PAYMENT ғᴏʀ ɪɴsᴛᴀɴᴛ ᴠᴇʀɪғɪᴄᴀᴛɪᴏɴ.</b>\n"
+        "<b>ɪғ ʏᴏᴜ ᴅᴏ ɴᴏᴛ ᴛᴀᴘ ɪᴛ, ᴛʜᴇ ʙᴏᴛ ᴡɪʟʟ ᴀᴜᴛᴏ-ᴄʜᴇᴄᴋ ᴀᴛ QR ᴇxᴘɪʀʏ.</b>"
     )
 
     sections = ["<b>ᴘᴀʏᴍᴇɴᴛ ᴏʀᴅᴇʀ</b>", details_block]
@@ -412,7 +419,7 @@ def _build_qr_caption(order: dict) -> str:
 def _build_qr_keyboard(order: dict, *, support_url: Optional[str]) -> InlineKeyboardMarkup:
     """Build the QR message keyboard."""
     rows = [
-        [InlineKeyboardButton("ᴄʜᴇᴄᴋ ᴘᴀʏᴍᴇɴᴛ", callback_data=f"pay:check:{order['lookup_code']}")],
+        [InlineKeyboardButton("ɪ ʜᴀᴠᴇ ᴘᴀɪᴅ • ᴠᴇʀɪғʏ", callback_data=f"pay:check:{order['lookup_code']}")],
     ]
     if support_url:
         rows.append([InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", url=support_url)])
@@ -524,11 +531,12 @@ async def _finalize_terminal_ui(client: Client, message, order: dict, ui_key: st
 
 
 def _build_activated_caption(order: dict) -> str:
-    """Buyer-facing activation card shown on the QR message when there is no
-    access channel (or channel delivery failed) -- uses only the order's own
-    immutable snapshot fields.  No "Payment Verified" heading; a thank-you
-    line is used instead so the tone is warmer and there is no duplicate
-    message when the Premium Access DM was already sent."""
+    """Buyer-facing payment/premium confirmation shown on the QR message.
+
+    Channel products also receive a separate Premium Access DM containing the
+    channel details and channel button.  All values here come from the order's
+    immutable snapshot fields.
+    """
     if order.get("is_lifetime"):
         validity_line = "<b>ᴠᴀʟɪᴅɪᴛʏ:</b> ʟɪғᴇᴛɪᴍᴇ"
     else:
@@ -636,15 +644,15 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
         await safe_answer_callback(callback_query, ORDER_ALREADY_PAID_ALERT_TEXT, show_alert=True)
         return
 
-    if status in ("expired", "failed", "order_mismatch", "amount_mismatch"):
-        # Make sure the button is gone even if an earlier edit attempt failed
-        # (e.g. the background monitor's edit_or_send fell through to a
-        # fallback DM instead of editing this exact message).
+    if status in ("failed", "order_mismatch", "amount_mismatch"):
+        # Hard terminal provider/mismatch states stay closed.  ``expired`` is
+        # intentionally recoverable: VC Gateway may index a genuine UPI
+        # payment after the short QR timer has elapsed.
         await _finalize_terminal_ui(client, callback_query.message, order, status)
         await safe_answer_callback(callback_query, ORDER_EXPIRED_ALERT_TEXT, show_alert=True)
         return
 
-    if status not in ("pending", "review"):
+    if status not in ("pending", "review", "expired"):
         await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
         return
 
@@ -657,14 +665,50 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
         await safe_answer_callback(callback_query, ORDER_REVIEW_EXPIRED_ALERT_TEXT, show_alert=True)
         return
 
-    # Load settings for api_key + merchant + support URL.
+    # The buyer explicitly pressed Verify, so arm verification and immediately
+    # perform the first provider lookup in this same callback.  This restores
+    # the expected button behaviour: the first tap actually checks VC Gateway
+    # instead of only queueing a lookup several minutes later.
+    if status == "pending" and not bool(order.get("verification_started")):
+        armed = await orders.arm_verification_after_payment(
+            order["_id"], next_check_at=datetime.now(timezone.utc)
+        )
+        if armed:
+            order["verification_started"] = True
+            order["next_check_at"] = datetime.now(timezone.utc)
+            log.info(
+                "Payment verification armed for %s; running first VC check now.",
+                mask_order_id(order["order_id"]),
+            )
+        else:
+            # Another concurrent tap/background path may have armed it. Refresh
+            # before acquiring the lease so we keep one provider call at a time.
+            refreshed = await orders.get_order_by_lookup_code(lookup_code)
+            if refreshed is not None:
+                order = refreshed
+                status = order.get("status")
+
+    # After a real provider attempt returns non-paid, next_check_at is moved a
+    # few seconds into the future.  Repeated taps during that tiny retry window
+    # should not hammer VC Gateway; the scheduled background recheck will run.
+    next_check_at = order.get("next_check_at")
+    if (
+        status == "pending"
+        and bool(order.get("verification_started"))
+        and isinstance(next_check_at, datetime)
+        and next_check_at > datetime.now(timezone.utc)
+    ):
+        await safe_answer_callback(
+            callback_query, ORDER_CHECK_QUEUED_ALERT_TEXT, show_alert=True
+        )
+        return
+
+    # Load settings for VC Gateway API key + support URL.
     current_settings = await settings.get_settings()
     api_key = current_settings.get("payment_api_key")
     if not api_key:
         await safe_answer_callback(callback_query, PAYMENTS_DISABLED_ALERT_TEXT, show_alert=True)
         return
-
-    merchant = current_settings.get("payment_merchant") or None
 
     # Get the shared HTTP client from the bot.
     api_client = getattr(client, "payment_api_client", None)
@@ -678,14 +722,17 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
         await safe_answer_callback(callback_query, CHECK_RATE_LIMITED_ALERT_TEXT, show_alert=True)
         return
 
-    result = await api_client.check_status(order["order_id"], api_key=api_key, merchant=merchant)
+    result = await api_client.check_status(order["order_id"], amount=int(order["amount"]), api_key=api_key)
 
     if result.outcome == "failed":
         # txn_failure policy: record streak and stay pending.
         # Never permanently mark as failed on a single provider failure.
+        # VC Gateway can initially report FAILED before a just-completed UPI
+        # payment has been indexed.  Recheck quickly; never ask the buyer to
+        # pay again on this response alone.
         next_check_at = (
             datetime.now(timezone.utc)
-            + timedelta(seconds=config.PAYMENT_FAILURE_RETRY_SECONDS)
+            + timedelta(seconds=_VC_RETRY_SECONDS)
         )
         if status == "pending":
             await orders.record_provider_failure(
@@ -698,11 +745,31 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
         return
 
     if result.outcome == "error":
+        # The buyer explicitly pressed Check Payment, so verification is now
+        # armed.  Retry automatically instead of waiting until QR expiry.
+        if status == "pending":
+            await orders.schedule_next_check(
+                order["_id"],
+                next_check_at=datetime.now(timezone.utc) + timedelta(seconds=_VC_RETRY_SECONDS),
+                provider_status=result.raw_status_text,
+                last_error_type=result.error_type,
+                increment_consecutive_errors=True,
+            )
         await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
         return
 
     if result.outcome != "paid":
-        # "pending" or "not_found"
+        # "pending" or "not_found".  Because the buyer explicitly started
+        # verification, keep checking in the background every ~15 seconds.
+        # Fresh orders are never auto-queried before this point.
+        if status == "pending":
+            await orders.schedule_next_check(
+                order["_id"],
+                next_check_at=datetime.now(timezone.utc) + timedelta(seconds=_VC_RETRY_SECONDS),
+                provider_status=result.raw_status_text,
+                last_error_type=result.error_type,
+                reset_consecutive_errors=True,
+            )
         if status == "review":
             await safe_answer_callback(callback_query, ORDER_UNDER_REVIEW_ALERT_TEXT, show_alert=True)
         else:
@@ -711,8 +778,8 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
 
     # Provider says paid -- run the exact same evidence check used by the
     # background monitor (services.payment_verification.evaluate_payment_evidence).
-    # A bare recognized status with no order ID, amount, or reference is never
-    # sufficient evidence on its own -- see that module for the full rationale.
+    # VC Gateway SUCCESS may omit echoed fields; the API client binds missing
+    # order/amount values to the authenticated request. Explicit mismatches fail.
     evidence = evaluate_payment_evidence(order, result)
 
     if evidence.code == "order_mismatch":
@@ -729,21 +796,25 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
         await safe_answer_callback(callback_query, ORDER_AMOUNT_MISMATCH_ALERT_TEXT, show_alert=True)
         return
 
-    if evidence.code in ("missing_order_id", "missing_amount", "missing_reference"):
+    if evidence.code in ("missing_order_id", "missing_amount"):
         # Insufficient evidence -- never activate on this alone. Move to
         # review (identical policy to the background monitor) so staff can
         # confirm manually; the buyer just sees "not detected yet". The
         # "Check Payment" button is deliberately left in place -- the order
         # is still within its (freshly started) review grace window.
-        if status != "review":
+        if status == "pending":
             await orders.mark_as_review(
+                order["_id"], reason=f"insufficient_payment_evidence:{evidence.code}"
+            )
+        elif status == "expired":
+            await orders.move_failed_to_review_for_recheck(
                 order["_id"], reason=f"insufficient_payment_evidence:{evidence.code}"
             )
         await safe_answer_callback(callback_query, ORDER_UNDER_REVIEW_ALERT_TEXT, show_alert=True)
         return
 
-    # evidence.ok is True from here on -- reference is present; check reuse.
-    if await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
+    # A gateway UTR/transaction reference is optional; reject reuse when present.
+    if result.payment_reference and await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
         await safe_answer_callback(callback_query, ORDER_STILL_PENDING_ALERT_TEXT, show_alert=True)
         return
 
@@ -764,29 +835,21 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
     # fulfilled=False) for the background monitor's per-tick retry
     # (``_retry_unfulfilled_orders``), which is idempotent via
     # ``fulfill_paid_order``'s own ``applied_order_ids`` guard and will send
-    # the single "activated" notification once fulfillment actually succeeds.
+    # the payment confirmation and (for channel products) the separate access
+    # message once fulfillment actually succeeds.
     result = await fulfill_paid_order(client, claimed)
     if result.success:
-        if result.has_channel and result.channel_delivered:
-            # The Premium Access message already delivered is the single
-            # buyer confirmation.  Best-effort delete the QR/order message
-            # so the buyer does not see two success messages.
-            try:
-                if callback_query.message is not None:
-                    await callback_query.message.delete()
-            except (RPCError, ValueError, TypeError, OSError, AttributeError):
-                pass  # Deletion is best-effort; the old QR becomes stale but harmless.
-        else:
-            # No channel product, or channel delivery was a no-op/failed.
-            # Edit the QR message in place with the activation card.
-            support_url = settings.build_support_url(current_settings)
-            await _edit_or_send_status(
-                client,
-                callback_query.message,
-                claimed,
-                text=_build_activated_caption(claimed),
-                keyboard=_build_verified_keyboard(support_url=support_url),
-            )
+        # Keep the payment/premium confirmation visible even when a protected
+        # channel access message was delivered.  Channel access is a separate
+        # follow-up message with its own single "YOUR CHANNEL" button.
+        support_url = settings.build_support_url(current_settings)
+        await _edit_or_send_status(
+            client,
+            callback_query.message,
+            claimed,
+            text=_build_activated_caption(claimed),
+            keyboard=_build_verified_keyboard(support_url=support_url),
+        )
         await safe_answer_callback(callback_query)
     else:
         log.error(
@@ -837,7 +900,7 @@ async def recheck_order_command(client: Client, message: Message) -> None:
     if len(parts) < 2 or not parts[1].strip():
         await message.reply_text(
             "<b>ᴜsᴀɢᴇ: /recheckorder &lt;order_id&gt;</b>\n\n"
-            "<b>ᴏɴʟʏ ᴏʀᴅᴇʀs ᴡɪᴛʜ sᴛᴀᴛᴜs=ғᴀɪʟᴇᴅ ᴀɴᴅ ᴘʀᴏᴠɪᴅᴇʀ_sᴛᴀᴛᴜs=ᴛxɴ_ғᴀɪʟᴜʀᴇ ᴀʀᴇ ᴇʟɪɢɪʙʟᴇ.</b>"
+            "<b>ᴇxᴘɪʀᴇᴅ ᴏʀᴅᴇʀs ᴀɴᴅ ғᴀɪʟᴇᴅ/ᴛxɴ_ғᴀɪʟᴜʀᴇ ᴏʀᴅᴇʀs ᴄᴀɴ ʙᴇ ʀᴇᴄʜᴇᴄᴋᴇᴅ.</b>"
         )
         return
 
@@ -851,12 +914,14 @@ async def recheck_order_command(client: Client, message: Message) -> None:
     current_status = order.get("status")
     current_provider_status = order.get("provider_status")
 
-    if current_status != "failed" or current_provider_status != "txn_failure":
+    eligible = current_status == "expired" or (
+        current_status == "failed" and current_provider_status == "txn_failure"
+    )
+    if not eligible:
         await message.reply_text(
             f"<b>ᴏʀᴅᴇʀ {safe_text(order_id)} ɪs ɴᴏᴛ ᴇʟɪɢɪʙʟᴇ ғᴏʀ ʀᴇᴄʜᴇᴄᴋ.</b>\n"
             f"<b>sᴛᴀᴛᴜs: {safe_text(current_status or 'unknown')}</b>\n"
-            f"<b>ᴘʀᴏᴠɪᴅᴇʀ: {safe_text(current_provider_status or 'none')}</b>\n\n"
-            "<b>ᴏɴʟʏ sᴛᴀᴛᴜs=ғᴀɪʟᴇᴅ ᴡɪᴛʜ ᴘʀᴏᴠɪᴅᴇʀ=ᴛxɴ_ғᴀɪʟᴜʀᴇ ɪs ᴇʟɪɢɪʙʟᴇ.</b>"
+            f"<b>ᴘʀᴏᴠɪᴅᴇʀ: {safe_text(current_provider_status or 'none')}</b>"
         )
         return
 

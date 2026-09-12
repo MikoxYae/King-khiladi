@@ -96,7 +96,10 @@ async def activate_or_extend(
     now = datetime.now(timezone.utc)
     is_lifetime_plan = bool(plan["is_lifetime"])
     # Duration expressed in milliseconds for the MongoDB $add operator.
-    duration_ms: int = int(plan["duration_days"]) * 24 * 3600 * 1000
+    # ``duration_days`` may be fractional for manual hour-based grants.
+    # Paid catalog plans still use whole integer days, so this is fully
+    # backwards compatible while allowing exact 1h/6h/12h manual expiries.
+    duration_ms: int = int(round(float(plan["duration_days"]) * 24 * 3600 * 1000))
 
     # Reusable sub-expressions -----------------------------------------------
 
@@ -235,7 +238,7 @@ async def add_manual_grant(
     *,
     user_id: int,
     product: dict[str, Any],
-    duration_days: Optional[int],
+    duration_days: Optional[float],
     is_lifetime: bool,
     action_id: str,
     added_by: int,
@@ -250,7 +253,7 @@ async def add_manual_grant(
     plan: dict[str, Any] = {
         "_id": ObjectId(),
         "code": "MANUAL",
-        "name": "Lifetime (manual)" if is_lifetime else f"{duration_days}d (manual)",
+        "name": "Lifetime (manual)" if is_lifetime else f"{duration_days:g}d (manual)",
         "is_lifetime": is_lifetime,
         "duration_days": duration_days or 0,
     }

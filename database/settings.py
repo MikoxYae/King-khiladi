@@ -13,20 +13,15 @@ from database.db import get_collection
 
 _SETTINGS_ID = "global"
 
-SELLGRAM_UPI_ID = "paytm.s20gmbu@pty"
-SELLGRAM_MERCHANT = "6ZTV7M"
 
 _DEFAULTS: dict[str, Any] = {
     "_id": _SETTINGS_ID,
     "support_user_id": None,
     "support_username": None,
     "support_name": None,
-    "upi_id": SELLGRAM_UPI_ID,
-    "payee_name": None,
+    "upi_id": None,
+    "payee_name": "Payee",
     "payment_api_key": None,
-    # payment_merchant is optional -- only sent to the provider when configured.
-    # Never shown to buyers; displayed masked in the Settings panel.
-    "payment_merchant": SELLGRAM_MERCHANT,
     "payments_enabled": False,
     "updated_by": None,
     "updated_at": None,
@@ -74,21 +69,6 @@ async def update_settings(fields: dict[str, Any], *, updated_by: int) -> None:
         raise RuntimeError("Failed to update settings in the database.") from error
 
 
-async def apply_sellgram_profile(*, updated_by: int) -> None:
-    """Apply the currently approved Sellgram UPI and merchant profile.
-
-    Only these two fields are changed. Existing API key, payee name, payment
-    enable state, users, plans and orders remain untouched.
-    """
-    await update_settings(
-        {
-            "upi_id": SELLGRAM_UPI_ID,
-            "payment_merchant": SELLGRAM_MERCHANT,
-        },
-        updated_by=updated_by,
-    )
-
-
 async def clear_support(*, updated_by: int) -> None:
     await update_settings(
         {"support_user_id": None, "support_username": None, "support_name": None},
@@ -97,12 +77,8 @@ async def clear_support(*, updated_by: int) -> None:
 
 
 def is_payment_configured(settings_doc: dict[str, Any]) -> bool:
-    """True once UPI ID, payee name, and the payment API key are all set."""
-    return bool(
-        settings_doc.get("upi_id")
-        and settings_doc.get("payee_name")
-        and settings_doc.get("payment_api_key")
-    )
+    """True once the VC Gateway API key and receiving UPI ID are set."""
+    return bool(settings_doc.get("upi_id") and settings_doc.get("payment_api_key"))
 
 
 def build_support_url(settings_doc: dict[str, Any]) -> Optional[str]:

@@ -1,0 +1,2 @@
+Fixes direct execution of scripts/check_vc_gateway_live.py by adding the President2 project root to sys.path before importing database/services modules.
+No config.py changes.

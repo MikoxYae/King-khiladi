@@ -22,7 +22,6 @@ from pyrogram.errors import PeerIdInvalid, RPCError
 
 import config
 from database.db import close_database, connect_database
-from database.settings import apply_sellgram_profile
 from services.payment_api import PaymentApiClient
 from services.channel_sweep import ChannelAccessSweep
 from services.payment_monitor import PaymentMonitor, reconcile_unfulfilled_orders
@@ -79,12 +78,8 @@ class MikoBot(Client):
 
         log.info("Logged in as %s (id: %s)", self.bot_name, self.bot_id)
 
-        # Open the shared HTTP session before the monitor starts. The session
-        # is closed in stop() even if startup fails partway through.
-        # Keep the live Sellgram receiving profile synchronized with the
-        # provider-approved values before any new QR or status check is made.
-        await apply_sellgram_profile(updated_by=config.OWNER_ID)
-
+        # Open one shared HTTP session for VC Gateway checks. The session is
+        # closed in stop() even if startup fails partway through.
         self.payment_api_client = PaymentApiClient()
         await self.payment_api_client.open()
 

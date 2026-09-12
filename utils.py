@@ -134,28 +134,54 @@ def parse_positive_user_id(value: str) -> Optional[int]:
 # Manual premium grant duration parsing (staff /addpremium)
 # ---------------------------------------------------------------------------
 
-_MANUAL_DURATION_RE = re.compile(r"^(\d{1,4})([dwmy])$")
-_MANUAL_DURATION_DAY_MULTIPLIERS = {"d": 1, "w": 7, "m": 30, "y": 365}
-_MANUAL_DURATION_MAX_DAYS = 3650 * 10  # sanity cap: 100 years
+_MANUAL_DURATION_RE = re.compile(
+    r"^(\d{1,6})(h|hr|hrs|hour|hours|d|day|days|w|week|weeks|m|mo|mon|month|months|y|yr|yrs|year|years)$"
+)
+_MANUAL_DURATION_SECONDS = {
+    "h": 3600,
+    "hr": 3600,
+    "hrs": 3600,
+    "hour": 3600,
+    "hours": 3600,
+    "d": 86400,
+    "day": 86400,
+    "days": 86400,
+    "w": 7 * 86400,
+    "week": 7 * 86400,
+    "weeks": 7 * 86400,
+    "m": 30 * 86400,
+    "mo": 30 * 86400,
+    "mon": 30 * 86400,
+    "month": 30 * 86400,
+    "months": 30 * 86400,
+    "y": 365 * 86400,
+    "yr": 365 * 86400,
+    "yrs": 365 * 86400,
+    "year": 365 * 86400,
+    "years": 365 * 86400,
+}
+_MANUAL_DURATION_MAX_SECONDS = 3650 * 10 * 86400  # sanity cap: 100 years
 
 
-def parse_manual_duration(value: str) -> Optional[tuple[Optional[int], bool]]:
+def parse_manual_duration(value: str) -> Optional[tuple[Optional[float], bool]]:
     """Parse a staff-supplied manual-grant duration string.
 
-    Accepts ``"lifetime"`` (case-insensitive) or ``"<N><unit>"`` where
-    ``unit`` is one of ``d`` (days) / ``w`` (weeks, ×7) / ``m`` (months,
-    ×30) / ``y`` (years, ×365) and ``N`` is a positive integer, e.g.
-    ``"30d"``, ``"2w"``, ``"6m"``, ``"1y"``.
+    Accepted forms (case-insensitive):
+      - ``lifetime``
+      - hours: ``12h``, ``12hr``, ``12hours``
+      - days: ``30d``, ``30days``
+      - weeks: ``2w``, ``2weeks``
+      - months: ``6m``, ``6mo``, ``6months`` (30 days/month)
+      - years: ``1y``, ``1year`` (365 days/year)
 
-    Returns ``(duration_days, is_lifetime)`` where ``duration_days`` is
-    ``None`` when ``is_lifetime`` is ``True``. Returns ``None`` when the
-    input matches neither accepted form, is non-positive, or exceeds a
-    100-year sanity cap.
+    Returns ``(duration_days, is_lifetime)``. ``duration_days`` may be a
+    fractional number for hour-based grants; the membership engine converts
+    that value to milliseconds so hour expiries remain exact.
     """
-    cleaned = value.strip().lower()
+    cleaned = re.sub(r"\s+", "", (value or "").strip().lower())
     if not cleaned:
         return None
-    if cleaned == "lifetime":
+    if cleaned in {"lifetime", "life", "forever"}:
         return None, True
 
     match = _MANUAL_DURATION_RE.match(cleaned)
@@ -166,17 +192,32 @@ def parse_manual_duration(value: str) -> Optional[tuple[Optional[int], bool]]:
     if amount <= 0:
         return None
     unit = match.group(2)
-    days = amount * _MANUAL_DURATION_DAY_MULTIPLIERS[unit]
-    if days <= 0 or days > _MANUAL_DURATION_MAX_DAYS:
+    seconds = amount * _MANUAL_DURATION_SECONDS[unit]
+    if seconds <= 0 or seconds > _MANUAL_DURATION_MAX_SECONDS:
         return None
-    return days, False
+
+    days = seconds / 86400
+    # Keep whole-day values as ints for backwards-compatible documents/UI,
+    # but preserve fractional days for hour-based grants.
+    return (int(days) if float(days).is_integer() else days), False
 
 
-def format_manual_duration_label(duration_days: Optional[int], is_lifetime: bool) -> str:
-    """Human-readable label for a parsed manual-grant duration."""
+def format_manual_duration_label(duration_days: Optional[float], is_lifetime: bool) -> str:
+    """Human-readable fallback label for a parsed manual-grant duration.
+
+    ``premium_manual.py`` preserves the user's original unit for the normal
+    UI (e.g. ``2 Months``). This helper remains a safe fallback for older
+    sessions/documents that only contain ``duration_days``.
+    """
     if is_lifetime:
         return "Lifetime"
-    return f"{duration_days} day(s)"
+    if duration_days is None:
+        return "N/A"
+    total_hours = round(float(duration_days) * 24)
+    if total_hours < 24:
+        return f"{total_hours} hour(s)"
+    whole_days = int(round(float(duration_days)))
+    return f"{whole_days} day(s)"
 
 
 # ---------------------------------------------------------------------------

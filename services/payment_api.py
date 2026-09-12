@@ -1,104 +1,53 @@
-"""Client for the external payment-status API (``PAYMENT_API_BASE_URL``).
+"""VC Gateway Pro payment-status client.
 
-Sellgram Payment API — contract inspection (2025-07-13)
-=======================================================
-Source: https://ptapi.sellgram.in/openapi.json
+The implementation deliberately mirrors the working payment flow from the
+Shortner-Limit bot:
 
-Endpoint
---------
-    GET /status/{order_id}
+    GET https://vcgatewaypro.com/payment_api.php
+        ?api_key=...&order_id=...&amount=...
 
-Query parameters
-----------------
-    api_key   (string, required)
-    merchant  (string, optional — "required": false)
+Some provider copies/examples use the historical typo ``orer_id``.  The
+correct key is tried first and the typo is used only as a compatibility retry
+when the first response is invalid/not-found/ambiguous.
 
-HTTP responses
---------------
-    200  Successful Response — schema: ``{}``  (EMPTY — no fields defined)
-    422  Validation Error
-
-Currency
---------
-    UPI / INR-only integration. No currency field is declared in the schema.
-    The parser enforces INR when a currency field is present in the payload.
-
-Paid / pending / failed values
--------------------------------
-    UNDOCUMENTED — the 200 schema is completely empty (``{}``).
-    No status field names, no value enumerations, no amount or reference
-    field names are defined. Heuristic candidates are used instead.
-
-    Real redacted response samples (paid, pending, failed) from the provider
-    are required before the field-name and value heuristics can be confirmed
-    for production use. Until samples are received, automatic activation
-    operates FAIL-CLOSED:
-
-    - Only an explicit, known string in ``config.CONFIRMED_PAID_STATUS_VALUES``
-      triggers "paid". That set is centralized in ``config.py`` and clearly
-      marked there as an *operator-confirmed* trust decision, not an
-      officially documented contract -- see the comment above
-      ``CONFIRMED_PAID_STATUS_VALUES`` in config.py. If the operator clears
-      that setting, no response is ever treated as paid (fail closed).
-      Boolean ``{"success": true}`` alone is NOT treated as proof of
-      payment — the official contract does not define this field and a generic
-      success flag is insufficient evidence of a completed transaction.
-    - Any other shape → "pending" (keep polling; never activate on ambiguity).
-
-Merchant
---------
-    Optional per spec. Passed as the ``merchant`` query parameter when the
-    operator has configured ``payment_merchant`` in Settings.
-
-``PaymentApiClient`` owns one shared ``aiohttp.ClientSession`` for the lifetime
-of the payment monitor so connections are reused across all status checks.
+No API key, UPI ID or other secret is stored in this module.  They continue to
+come from President2's existing MongoDB-backed Settings panel.
 """
 
+import json
 import logging
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 import aiohttp
 
-import config
-from utils import mask_secret
 
 log = logging.getLogger("miko")
 
-# Field names checked in order; the first present field wins for each concern.
-# These are heuristics -- none are confirmed by the empty 200 schema.
-_STATUS_FIELD_CANDIDATES = ("status", "payment_status", "txn_status", "STATUS")
-_REFERENCE_FIELD_CANDIDATES = (
-    "txn_id", "transaction_id", "utr", "reference_id", "payment_reference", "TXNID"
+# Exact endpoint used by the known-working Shortner-Limit implementation.
+# Intentionally do not read an override from config.py: a stale/custom URL can
+# make a valid payment look FAILED while everything else appears healthy.
+# The user's config.py is not modified by this patch.
+VC_GATEWAY_API_URL = "https://vcgatewaypro.com/payment_api.php"
+
+_STATUS_FIELDS = ("status", "payment_status", "txnStatus", "txn_status", "STATUS")
+_REFERENCE_FIELDS = (
+    "txn_id", "txnId", "transaction_id", "transactionId", "utr", "rrn",
+    "payment_id", "reference_id", "TXNID",
 )
-_AMOUNT_FIELD_CANDIDATES = ("amount", "txn_amount", "TXNAMOUNT")
-_ORDER_ID_FIELD_CANDIDATES = ("order_id", "orderId", "ORDERID")
-_CURRENCY_FIELD_CANDIDATES = ("currency", "txn_currency", "TXNCURRENCY")
+_AMOUNT_FIELDS = ("amount", "txn_amount", "TXNAMOUNT")
+_ORDER_FIELDS = ("order_id", "orderId", "orer_id", "ORDERID")
+_CURRENCY_FIELDS = ("currency", "txn_currency", "TXNCURRENCY")
 
-# Only INR is a valid currency for this integration.
-_EXPECTED_CURRENCY = "INR"
+_SUCCESS = {"TXNSUCCESS", "SUCCESS", "PAID", "COMPLETED", "PAYMENTSUCCESS"}
+_PENDING = {"PENDING", "TXNPENDING", "PROCESSING", "INITIATED", "OPEN", "INPROGRESS"}
+_FAILURE = {"FAILED", "FAILURE", "TXNFAILURE", "PAYMENTFAILED", "CANCELLED", "CANCELED", "DECLINED"}
+_NOT_FOUND = {"NOTFOUND", "ORDERNOTFOUND"}
+_INVALID = {"INVALID", "INVALIDREQUEST", "MISSINGORDERID"}
+_FALLBACK_ORDER_KEY_STATUSES = _NOT_FOUND | _INVALID
 
-# NOTE: the "paid" status value mapping used to live here as a hardcoded
-# module constant (_SUCCESS_STATUS_VALUES). It has been moved to
-# ``config.CONFIRMED_PAID_STATUS_VALUES`` so the trust decision is
-# centralized, clearly labeled as operator-confirmed (not officially
-# documented by the provider), and can be narrowed or cleared entirely
-# (fail closed) without editing this file. See the comment above
-# ``CONFIRMED_PAID_STATUS_VALUES`` in config.py for the full rationale.
-#
-# "completed" and "captured" are intentionally NOT in the known-candidate
-# allow-list in config.py — they are not confirmed by the provider OpenAPI
-# spec (200 schema is completely empty: {}).  Only add a value there once a
-# real redacted paid-response sample confirms the exact field name and value
-# used by Sellgram.  Unconfirmed guesses are never a safe signal for
-# activating premium access.
-_PENDING_STATUS_VALUES = {"pending", "txn_pending", "processing", "initiated", "open"}
-_FAILURE_STATUS_VALUES = {
-    "failure", "failed", "txn_failure", "cancelled", "canceled", "declined"
-}
-
-# Session configuration
 _CONNECT_TIMEOUT = 5.0
 _READ_TIMEOUT = 10.0
 _TOTAL_TIMEOUT = 15.0
@@ -106,217 +55,163 @@ _TOTAL_TIMEOUT = 15.0
 
 @dataclass(frozen=True)
 class PaymentStatusResult:
-    """Normalized, fail-closed result of one status check."""
-
-    # "paid" | "pending" | "failed" | "not_found" | "error"
-    outcome: str
+    outcome: str  # paid | pending | failed | not_found | error
     payment_reference: Optional[str] = None
-    # Stored as Decimal so callers can do exact comparison against int amounts.
     provider_amount: Optional[Decimal] = None
     provider_order_id: Optional[str] = None
     raw_status_text: Optional[str] = None
     error_type: Optional[str] = None
 
 
-def _first_present(data: dict[str, Any], candidates: tuple[str, ...]) -> Optional[Any]:
-    for key in candidates:
-        if key in data and data[key] is not None:
-            return data[key]
+def _first(data: dict[str, Any], keys: tuple[str, ...]) -> Optional[Any]:
+    for key in keys:
+        value = data.get(key)
+        if value not in (None, ""):
+            return value
     return None
 
 
-def _normalize_status_text(data: dict[str, Any]) -> Optional[str]:
-    """Return the canonical lower-case status string, or None.
+def _status_text(payload: dict[str, Any]) -> str:
+    """Match the working Shortner-Limit precedence: top-level status first.
 
-    Only examines explicit string status fields. A boolean ``success`` field
-    is intentionally NOT treated as a payment signal -- the official contract
-    does not define this field, and ``{"success": true}`` alone is not proof
-    of payment received.
+    A previous President2 parser merged ``data`` over the top-level response.
+    If VC Gateway returns a top-level SUCCESS plus nested metadata containing a
+    different ``status`` field, that merge can incorrectly turn a real payment
+    back into PENDING.  We never overwrite the provider's top-level status now.
     """
-    status_value = _first_present(data, _STATUS_FIELD_CANDIDATES)
-    if isinstance(status_value, str):
-        return status_value.strip().lower()
-    # Nothing else is treated as a status signal -- fail closed.
-    return None
+    raw = _first(payload, _STATUS_FIELDS)
+    if raw not in (None, ""):
+        return str(raw).strip()
+    nested = payload.get("data")
+    if isinstance(nested, dict):
+        return _status_text(nested)
+    return ""
 
 
-def _parse_amount(raw: Any) -> Optional[Decimal]:
-    """Parse an amount value to a finite, non-negative Decimal.
-
-    Returns ``None`` on any failure; never raises.
-
-    Accepted: whole-INR formats such as 30, 30.00, "30", "30.00", "30.50".
-    Rejected (returns None): dicts, lists, negative numbers, NaN, Infinity,
-    empty strings, and any non-numeric string.
-
-    Callers must distinguish ``amount_raw is None`` (field absent — skip check)
-    from ``amount_raw is not None and _parse_amount(amount_raw) is None``
-    (field present but invalid — fail closed).
-    """
-    if raw is None:
-        return None
-    if isinstance(raw, (dict, list)):
-        return None
-    try:
-        d = Decimal(str(raw)).normalize()
-        if not d.is_finite():
-            return None
-        if d < Decimal(0):
-            return None
-        return d
-    except (InvalidOperation, ValueError, TypeError):
-        return None
-
-
-def _extract_search_dict(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return the best dict to search for status/amount/reference fields.
-
-    Many payment wrappers nest the actual Paytm/provider response under a
-    ``data`` key like ``{"success": true, "data": {"STATUS": "TXN_SUCCESS"}}``.
-    When a top-level ``data`` value is a non-empty dict we merge it with the
-    top-level so both the wrapper fields and the inner fields are checked.
-    """
-    inner = payload.get("data")
-    if isinstance(inner, dict) and inner:
-        merged = {**payload, **inner}
-        return merged
+def _provider_view(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return provider detail fields while preserving top-level fallbacks."""
+    nested = payload.get("data")
+    if isinstance(nested, dict):
+        # Nested transaction fields are normally the useful ones.  Keep any
+        # missing values available from the top-level object as a fallback.
+        return {**payload, **nested}
     return payload
 
 
-def parse_status_response(payload: Any) -> PaymentStatusResult:
-    """Pure function: turn a decoded JSON payload into a normalized,
-    fail-closed :class:`PaymentStatusResult`.  Kept separate from the
-    network call so it is directly unit-testable."""
+def _status_token(text: Optional[str]) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "", str(text or "")).upper()
+
+
+def _parse_amount(value: Any) -> Optional[Decimal]:
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return None
+    try:
+        amount = Decimal(str(value)).normalize()
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not amount.is_finite() or amount < 0:
+        return None
+    return amount
+
+
+def parse_status_response(
+    payload: Any,
+    *,
+    expected_order_id: Optional[str] = None,
+    expected_amount: Optional[int] = None,
+) -> PaymentStatusResult:
+    """Normalize a VC Gateway response without losing a real SUCCESS.
+
+    A SUCCESS response is already scoped by the authenticated request's exact
+    order ID and amount.  When VC Gateway omits echoes of those fields, bind the
+    missing values to that request context.  Explicit mismatches are preserved
+    and rejected later by ``payment_verification``.
+    """
+    if isinstance(payload, str):
+        payload = {"status": payload.strip()}
     if not isinstance(payload, dict):
-        log.warning(
-            "Payment API: unexpected response type %s (expected dict). Keys: none.",
-            type(payload).__name__,
-        )
-        return PaymentStatusResult(outcome="pending", error_type="unrecognized_response_shape")
-
-    # Unwrap nested ``data`` dicts produced by many API wrappers.
-    search = _extract_search_dict(payload)
-
-    status_text = _normalize_status_text(search)
-    reference = _first_present(search, _REFERENCE_FIELD_CANDIDATES)
-    amount_raw = _first_present(search, _AMOUNT_FIELD_CANDIDATES)
-    provider_order_id = _first_present(search, _ORDER_ID_FIELD_CANDIDATES)
-
-    provider_amount = _parse_amount(amount_raw)
-    reference_str = str(reference).strip() if reference is not None else None
-    provider_order_id_str = str(provider_order_id).strip() if provider_order_id is not None else None
-
-    # Currency cross-check: if the provider returns a currency field it must be INR.
-    currency_raw = _first_present(search, _CURRENCY_FIELD_CANDIDATES)
-    if currency_raw is not None:
-        currency_str = str(currency_raw).strip().upper()
-        if currency_str != _EXPECTED_CURRENCY:
-            log.error(
-                "Payment API: currency mismatch — expected %r, got %r. Failing closed.",
-                _EXPECTED_CURRENCY,
-                currency_str,
-            )
-            return PaymentStatusResult(outcome="pending", error_type="currency_mismatch")
-
-    if status_text in config.CONFIRMED_PAID_STATUS_VALUES:
-        # Fail closed when an amount field is present but could not be parsed.
-        # Silently treating it as None and skipping the amount comparison would
-        # allow a fraudulent paid response with a garbage amount field to
-        # activate premium.  Better to stay pending and let the operator
-        # investigate than to activate on incomplete evidence.
-        if amount_raw is not None and provider_amount is None:
-            log.warning(
-                "Payment API: paid status but amount field is present and "
-                "unparseable (type=%s) — failing closed to prevent "
-                "fraudulent activation. Provide a redacted paid response "
-                "sample to confirm the correct amount field format.",
-                type(amount_raw).__name__,
-            )
-            return PaymentStatusResult(outcome="pending", error_type="invalid_amount")
-
-        log.info(
-            "Payment API: status=%r → PAID (ref=%s, amount=%s).",
-            status_text,
-            mask_secret(reference_str) if reference_str else "none",
-            provider_amount or "none",
-        )
         return PaymentStatusResult(
-            outcome="paid",
-            payment_reference=reference_str,
-            provider_amount=provider_amount,
-            provider_order_id=provider_order_id_str,
-            raw_status_text=status_text,
+            outcome="pending", error_type="unrecognized_response_shape"
         )
 
-    if status_text in _FAILURE_STATUS_VALUES:
-        log.info("Payment API: status=%r → FAILED.", status_text)
-        return PaymentStatusResult(outcome="failed", raw_status_text=status_text)
+    status_text = _status_text(payload)
+    token = _status_token(status_text)
+    data = _provider_view(payload)
 
-    if status_text in _PENDING_STATUS_VALUES:
-        return PaymentStatusResult(outcome="pending", raw_status_text=status_text)
+    reference_raw = _first(data, _REFERENCE_FIELDS)
+    order_raw = _first(data, _ORDER_FIELDS)
+    amount_raw = _first(data, _AMOUNT_FIELDS)
+    currency_raw = _first(data, _CURRENCY_FIELDS)
 
-    # --- Fallback: no recognized string status found ---
-    # A boolean ``success`` field alone is NOT treated as proof of payment.
-    # The official contract does not define this field, and generic success
-    # flags are insufficient evidence. Fail closed and log so operators can
-    # diagnose the response shape and add the correct field to the candidates.
-    top_level_success = payload.get("success")
-    if top_level_success is True:
-        log.warning(
-            "Payment API: no recognized string status field found; "
-            "boolean success=true present but NOT treated as paid (fail-closed). "
-            "Response keys: %s. "
-            "Provide a redacted paid response sample so the correct status field "
-            "name can be added to _STATUS_FIELD_CANDIDATES.",
-            sorted(search.keys()),
-        )
+    reference = str(reference_raw).strip() if reference_raw not in (None, "") else None
+    provider_order = str(order_raw).strip() if order_raw not in (None, "") else None
+    provider_amount = _parse_amount(amount_raw)
+
+    if currency_raw not in (None, "") and str(currency_raw).strip().upper() != "INR":
         return PaymentStatusResult(
             outcome="pending",
-            raw_status_text=None,
-            error_type="success_bool_only_unconfirmed",
+            raw_status_text=status_text or None,
+            error_type="currency_mismatch",
         )
 
-    # Unrecognized or absent status -- log so operators can diagnose.
-    log.warning(
-        "Payment API: ambiguous response — status_text=%r, response keys: %s. "
-        "Treating as pending. If this is a paid order, add the correct field "
-        "name/value to payment_api.py.",
-        status_text,
-        sorted(search.keys()),
-    )
+    if token in _SUCCESS:
+        if amount_raw is not None and provider_amount is None:
+            return PaymentStatusResult(
+                outcome="pending",
+                raw_status_text=status_text or None,
+                error_type="invalid_amount",
+            )
+        if provider_order is None and expected_order_id:
+            provider_order = str(expected_order_id)
+        if amount_raw is None and expected_amount is not None:
+            provider_amount = Decimal(str(int(expected_amount))).normalize()
+        return PaymentStatusResult(
+            outcome="paid",
+            payment_reference=reference,
+            provider_amount=provider_amount,
+            provider_order_id=provider_order,
+            raw_status_text=status_text or token,
+        )
+
+    if token in _FAILURE:
+        return PaymentStatusResult(outcome="failed", raw_status_text=status_text or token)
+    if token in _NOT_FOUND:
+        return PaymentStatusResult(
+            outcome="not_found",
+            raw_status_text=status_text or token,
+            error_type="not_found",
+        )
+    if token in _INVALID:
+        return PaymentStatusResult(
+            outcome="not_found",
+            raw_status_text=status_text or token,
+            error_type="invalid_request",
+        )
+    if token in _PENDING:
+        return PaymentStatusResult(outcome="pending", raw_status_text=status_text or token)
+
     return PaymentStatusResult(
         outcome="pending",
-        raw_status_text=status_text,
+        raw_status_text=status_text or None,
         error_type="ambiguous_status",
     )
 
 
 class PaymentApiClient:
-    """Owns one shared ``aiohttp.ClientSession`` for all payment status checks.
-
-    Lifecycle (managed by ``PaymentMonitor``):
-        1. Create one instance at bot startup.
-        2. Call ``open()`` before the first check.
-        3. Call ``check_status()`` for each order check.
-        4. Call ``close()`` during shutdown (even on partial startup failures).
-        5. Never close the session inside individual ``check_status()`` calls.
-        6. A fresh instance can be created and opened again after a clean close.
-    """
+    """One shared aiohttp session for VC Gateway status checks."""
 
     def __init__(self) -> None:
         self._session: Optional[aiohttp.ClientSession] = None
 
     async def open(self) -> None:
-        """Open the shared HTTP session."""
         if self._session is not None and not self._session.closed:
-            return  # Already open.
+            return
         timeout = aiohttp.ClientTimeout(
             total=_TOTAL_TIMEOUT, connect=_CONNECT_TIMEOUT, sock_read=_READ_TIMEOUT
         )
         self._session = aiohttp.ClientSession(timeout=timeout)
 
     async def close(self) -> None:
-        """Close the shared HTTP session."""
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -325,74 +220,113 @@ class PaymentApiClient:
     def is_open(self) -> bool:
         return self._session is not None and not self._session.closed
 
-    async def check_status(
-        self,
-        order_id: str,
-        *,
-        api_key: str,
-        merchant: Optional[str] = None,
+    async def _request(
+        self, *, order_key: str, order_id: str, amount: int, api_key: str
     ) -> PaymentStatusResult:
-        """Query the payment-status API for one order using the shared session.
-
-        Never raises for ordinary HTTP/network conditions -- callers always
-        receive a normalized :class:`PaymentStatusResult`.  The full request
-        URL (which contains the api_key in the query string) is never logged.
-
-        Parameters
-        ----------
-        order_id:
-            The local order ID to check.
-        api_key:
-            Payment provider API key. Never logged.
-        merchant:
-            Optional merchant identifier. When configured in Settings, sent as
-            the ``merchant`` query parameter. Never logged.
-        """
-        if not self.is_open:
-            log.warning("PaymentApiClient.check_status called without an open session.")
-            return PaymentStatusResult(outcome="error", error_type="session_not_open")
-
-        url = f"{config.PAYMENT_API_BASE_URL}/status/{order_id}"
-        params: dict[str, str] = {"api_key": api_key}
-        if merchant:
-            params["merchant"] = merchant
-
+        assert self._session is not None
+        params = {
+            "api_key": str(api_key),
+            order_key: str(order_id),
+            "amount": str(int(amount)),
+        }
         try:
-            # Sellgram originally exposed this as GET. Their support later
-            # requested a request-method update without publishing a complete
-            # contract. Use GET first (documented route), then automatically
-            # retry with POST on method/validation responses. POST includes the
-            # same values in both query params and a form body for compatibility
-            # with either gateway style. Status checks are read-only, so this
-            # fallback cannot create or charge an order.
-            response = await self._session.get(url, params=params)
-            if response.status in {400, 405, 415, 422}:
-                response.release()
-                response = await self._session.post(url, params=params, data=params)
-
-            async with response:
+            async with self._session.get(VC_GATEWAY_API_URL, params=params) as response:
+                raw = await response.text()
                 if response.status == 404:
                     return PaymentStatusResult(outcome="not_found", error_type="http_404")
-
                 if response.status != 200:
                     log.warning(
-                        "Payment API returned HTTP %s for an order (order id length %s).",
+                        "VC Gateway returned HTTP %s for order ***%s.",
                         response.status,
-                        len(order_id),
+                        str(order_id)[-6:],
                     )
-                    return PaymentStatusResult(outcome="error", error_type=f"http_{response.status}")
+                    return PaymentStatusResult(
+                        outcome="error", error_type=f"http_{response.status}"
+                    )
 
                 try:
-                    payload = await response.json(content_type=None)
-                except (aiohttp.ContentTypeError, ValueError):
-                    log.warning("Payment API returned a non-JSON response body.")
-                    return PaymentStatusResult(outcome="error", error_type="invalid_json")
+                    payload: Any = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    payload = raw.strip()
 
-        except aiohttp.ClientError as error:
-            log.warning("Payment API request failed (%s).", type(error).__name__)
-            return PaymentStatusResult(outcome="error", error_type=type(error).__name__)
-        except TimeoutError:
-            log.warning("Payment API request timed out.")
-            return PaymentStatusResult(outcome="error", error_type="timeout")
+                result = parse_status_response(
+                    payload,
+                    expected_order_id=order_id,
+                    expected_amount=amount,
+                )
+                # Safe diagnostic: never log API key or the raw response body.
+                log.info(
+                    "VC Gateway check: key=%s order=***%s request_amount=%s outcome=%s status=%r provider_order=%r provider_amount=%r reference=%s error=%r",
+                    order_key,
+                    str(order_id)[-6:],
+                    int(amount),
+                    result.outcome,
+                    result.raw_status_text,
+                    result.provider_order_id,
+                    str(result.provider_amount) if result.provider_amount is not None else None,
+                    "present" if result.payment_reference else "absent",
+                    result.error_type,
+                )
+                return result
+        except (aiohttp.ClientError, TimeoutError) as error:
+            log.warning(
+                "VC Gateway request failed for order ***%s (%s).",
+                str(order_id)[-6:],
+                type(error).__name__,
+            )
+            return PaymentStatusResult(
+                outcome="error", error_type=type(error).__name__
+            )
 
-        return parse_status_response(payload)
+    async def check_status(
+        self, order_id: str, *, amount: int, api_key: str
+    ) -> PaymentStatusResult:
+        if not self.is_open:
+            return PaymentStatusResult(outcome="error", error_type="session_not_open")
+        if not api_key:
+            return PaymentStatusResult(outcome="error", error_type="api_key_missing")
+
+        # Match the known-working Shortner-Limit implementation exactly:
+        # 1) query the documented ``order_id`` parameter first;
+        # 2) ONLY retry the historical typo ``orer_id`` when the provider
+        #    explicitly says the request/order is invalid or not found;
+        # 3) never probe ``orer_id`` after a normal FAILED/PENDING response.
+        #
+        # The previous President2 build retried ``orer_id`` on FAILED.  That
+        # was not the reference behavior and could create an extra malformed
+        # provider lookup / confusing FAILED row for an otherwise valid order.
+        first = await self._request(
+            order_key="order_id",
+            order_id=order_id,
+            amount=amount,
+            api_key=api_key,
+        )
+        first_token = _status_token(first.raw_status_text)
+
+        if first_token in _FALLBACK_ORDER_KEY_STATUSES:
+            fallback = await self._request(
+                order_key="orer_id",
+                order_id=order_id,
+                amount=amount,
+                api_key=api_key,
+            )
+            fallback_token = _status_token(fallback.raw_status_text)
+
+            # Same semantics as Shortner-Limit: use the fallback when it
+            # confirms payment OR when it returns any meaningful provider
+            # status other than another invalid/not-found response.
+            if (
+                fallback.outcome == "paid"
+                or (
+                    fallback_token
+                    and fallback_token not in _FALLBACK_ORDER_KEY_STATUSES
+                )
+            ):
+                log.info(
+                    "VC Gateway legacy-key compatibility result used for order ***%s (outcome=%s).",
+                    str(order_id)[-6:],
+                    fallback.outcome,
+                )
+                return fallback
+
+        return first

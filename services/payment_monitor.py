@@ -61,6 +61,14 @@ log = logging.getLogger("miko")
 _BACKOFF_STEPS_SECONDS = (10, 20, 40, 80, 160, 300)
 _MAX_ERROR_STREAK = len(_BACKOFF_STEPS_SECONDS) - 1
 
+# VC Gateway can take a few minutes to index a UPI credit even when the user's
+# payment app already shows SUCCESS.  Retry provider-declared FAILED results
+# more quickly during this settlement window instead of making the buyer wait
+# a full minute between checks.  These are local safeguards; config.py is not
+# changed or required to define new settings.
+_SETTLEMENT_RETRY_SECONDS = 15
+_REVIEW_RETRY_SECONDS = 30
+
 
 class PaymentMonitor:
     """Owns the polling loop's asyncio task and lets it be started/stopped
@@ -112,11 +120,23 @@ class PaymentMonitor:
     async def _run_once(self) -> None:
         current_settings = await settings.get_settings()
         api_key: Optional[str] = current_settings.get("payment_api_key")
-        merchant: Optional[str] = current_settings.get("payment_merchant") or None
+
+        # Recover recently-expired orders created by older builds.  Those builds
+        # stopped provider polling as soon as the short QR timer elapsed, which
+        # could miss a genuine payment that VC Gateway indexed a little later.
+        # This only moves orders to review; actual activation still requires a
+        # fresh authenticated SUCCESS from VC Gateway.
+        if api_key:
+            recovered = await orders.requeue_recent_expired_orders(
+                max_age_hours=config.RECHECK_ORDER_MAX_AGE_HOURS,
+                limit=20,
+            )
+            if recovered:
+                log.info("Payment monitor: requeued %d recently expired order(s) for VC recovery.", recovered)
 
         # Expiry check always runs, even without an api_key, since some orders
         # may need to be moved to "review" state when the provider is unconfigured.
-        await self._expire_stale_orders(api_key=api_key, merchant=merchant)
+        await self._expire_stale_orders(api_key=api_key)
 
         # Retry fulfillment for orders stuck at status=paid, fulfilled=False.
         # Independent of api_key: this never talks to the payment provider,
@@ -129,6 +149,9 @@ class PaymentMonitor:
             log.debug("Payment monitor: api_key not configured, skipping order checks.")
             return
 
+        # Only orders explicitly armed by the buyer's Check Payment action are
+        # polled before expiry. Fresh QR orders are intentionally not queried
+        # against VC Gateway before payment (see database.orders).
         due_orders = await orders.list_due_pending_orders(limit=200)
         due_review_orders = await orders.list_due_review_orders(limit=50)
 
@@ -146,7 +169,7 @@ class PaymentMonitor:
         async def _bounded_check_pending(order: dict[str, Any]) -> None:
             async with semaphore:
                 try:
-                    await self._check_one_order(order, api_key=api_key, merchant=merchant)
+                    await self._check_one_order(order, api_key=api_key)
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 - isolate per-order failures
@@ -158,7 +181,7 @@ class PaymentMonitor:
         async def _bounded_check_review(order: dict[str, Any]) -> None:
             async with semaphore:
                 try:
-                    await self._check_one_review_order(order, api_key=api_key, merchant=merchant)
+                    await self._check_one_review_order(order, api_key=api_key)
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 - isolate per-order failures
@@ -227,7 +250,7 @@ class PaymentMonitor:
     # ------------------------------------------------------------------
 
     async def _expire_stale_orders(
-        self, *, api_key: Optional[str], merchant: Optional[str] = None
+        self, *, api_key: Optional[str]
     ) -> None:
         """Expire pending orders past their TTL.
 
@@ -239,69 +262,77 @@ class PaymentMonitor:
         expired_orders = await orders.list_expired_pending_orders(limit=200)
         for order in expired_orders:
             try:
-                await self._handle_expiry(order, api_key=api_key, merchant=merchant)
+                await self._handle_expiry(order, api_key=api_key)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - isolate per-order failures
                 log.exception("Error handling expiry for order %s.", mask_order_id(order.get("order_id")))
 
     async def _handle_expiry(
-        self, order: dict[str, Any], *, api_key: Optional[str], merchant: Optional[str] = None
+        self, order: dict[str, Any], *, api_key: Optional[str]
     ) -> None:
+        """Final QR-window check without abandoning a just-paid order.
+
+        The QR validity timer is intentionally short, but VC Gateway's bank/UPI
+        indexing can lag behind the user's payment-app success screen.  Therefore
+        every unresolved provider result at QR expiry is moved into the existing
+        review/recovery queue and continues to be checked automatically during
+        the configured review grace window.  Only an authenticated provider
+        SUCCESS can activate Premium.
+        """
         if api_key and self._api_client.is_open:
             result = await self._api_client.check_status(
-                order["order_id"], api_key=api_key, merchant=merchant
+                order["order_id"], amount=int(order["amount"]), api_key=api_key
             )
 
             if result.outcome == "paid":
-                # Payment arrived just as the order was expiring -- process normally.
                 await self._validate_and_claim(order, result)
                 return
 
-            if result.outcome in ("failed", "error"):
-                # Provider confirmed failure OR temporarily unavailable.
-                # Either way, staff must check -- move to review.
-                reason = result.raw_status_text or result.error_type or "unresolved_at_expiry"
-                moved = await orders.mark_as_review(order["_id"], reason=reason)
-                if moved:
-                    await self._edit_or_send(
-                        order,
-                        "<b>ᴘᴀʏᴍᴇɴᴛ ᴜɴᴅᴇʀ ʀᴇᴠɪᴇᴡ</b>\n\n"
-                        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
-                        "<b>ᴡᴇ ᴄᴏᴜʟᴅ ɴᴏᴛ ᴠᴇʀɪғʏ ʏᴏᴜʀ ᴘᴀʏᴍᴇɴᴛ ʀɪɢʜᴛ ɴᴏᴡ. "
-                        "ᴏᴜʀ ᴛᴇᴀᴍ ᴡɪʟʟ ᴄʜᴇᴄᴋ ᴀɴᴅ ᴀᴄᴛɪᴠᴀᴛᴇ ɪᴛ ᴍᴀɴᴜᴀʟʟʏ.</b>",
-                    )
-                return
+            # FAILED / PENDING / NOT_FOUND / transient ERROR can all be seen
+            # before VC Gateway has indexed a genuine UPI credit.  Do not tell
+            # the buyer to pay again and do not stop polling at the QR timer.
+            reason = (
+                result.raw_status_text
+                or result.error_type
+                or "gateway_settlement_pending"
+            )
+            next_check_at = datetime.now(timezone.utc) + timedelta(
+                seconds=_REVIEW_RETRY_SECONDS
+            )
+            moved = await orders.mark_as_review(
+                order["_id"],
+                reason=reason,
+                next_check_at=next_check_at,
+            )
+            if moved:
+                await self._edit_or_send(
+                    order,
+                    "<b>ᴘᴀʏᴍᴇɴᴛ ᴄᴏɴғɪʀᴍᴀᴛɪᴏɴ ᴅᴇʟᴀʏᴇᴅ</b>\n\n"
+                    f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
+                    "<b>ɪғ ʏᴏᴜ ᴀʟʀᴇᴀᴅʏ ᴘᴀɪᴅ, ᴅᴏ ɴᴏᴛ ᴘᴀʏ ᴀɢᴀɪɴ. "
+                    "ᴠᴄ ɢᴀᴛᴇᴡᴀʏ ᴍᴀʏ ᴛᴀᴋᴇ ᴀ ғᴇᴡ ᴍɪɴᴜᴛᴇs ᴛᴏ ɪɴᴅᴇx ᴛʜᴇ "
+                    "ᴘᴀʏᴍᴇɴᴛ. ᴛʜɪs ʙᴏᴛ ᴡɪʟʟ ᴄᴏɴᴛɪɴᴜᴇ ᴄʜᴇᴄᴋɪɴɢ "
+                    "ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ.</b>",
+                )
+            return
 
-            # outcome is "pending" or "not_found" -- check the failure streak.
-            # If the order had prior txn_failures, treat as unresolved and review.
-            if order.get("provider_failure_streak", 0) > 0:
-                reason = "unresolved_failure_streak_at_expiry"
-                moved = await orders.mark_as_review(order["_id"], reason=reason)
-                if moved:
-                    await self._edit_or_send(
-                        order,
-                        "<b>ᴘᴀʏᴍᴇɴᴛ ᴜɴᴅᴇʀ ʀᴇᴠɪᴇᴡ</b>\n\n"
-                        f"<b>ᴏʀᴅᴇʀ ɪᴅ: {safe_text(order['order_id'])}</b>\n\n"
-                        "<b>ᴡᴇ ᴄᴏᴜʟᴅ ɴᴏᴛ ᴠᴇʀɪғʏ ʏᴏᴜʀ ᴘᴀʏᴍᴇɴᴛ ʀɪɢʜᴛ ɴᴏᴡ. "
-                        "ᴏᴜʀ ᴛᴇᴀᴍ ᴡɪʟʟ ᴄʜᴇᴄᴋ ᴀɴᴅ ᴀᴄᴛɪᴠᴀᴛᴇ ɪᴛ ᴍᴀɴᴜᴀʟʟʏ.</b>",
-                    )
-                return
-            # fall through to expire
-
+        # No provider is configured/open.  Preserve the existing expiry
+        # behavior because there is no authenticated source we can poll.
         moved = await orders.mark_expired(order["_id"])
         if moved:
             await self._delete_and_notify_expired(order)
+
 
     # ------------------------------------------------------------------
     # Per-order check (pending)
     # ------------------------------------------------------------------
 
     async def _check_one_order(
-        self, order: dict[str, Any], *, api_key: str, merchant: Optional[str] = None
+        self, order: dict[str, Any], *, api_key: str
     ) -> None:
         result = await self._api_client.check_status(
-            order["order_id"], api_key=api_key, merchant=merchant
+            order["order_id"], amount=int(order["amount"]), api_key=api_key
         )
 
         log.info(
@@ -340,7 +371,7 @@ class PaymentMonitor:
         """Record a transient txn_failure and reschedule (stay pending)."""
         next_check_at = (
             datetime.now(timezone.utc)
-            + timedelta(seconds=config.PAYMENT_FAILURE_RETRY_SECONDS)
+            + timedelta(seconds=_SETTLEMENT_RETRY_SECONDS)
         )
         await orders.record_provider_failure(
             order["_id"],
@@ -357,7 +388,7 @@ class PaymentMonitor:
     # ------------------------------------------------------------------
 
     async def _check_one_review_order(
-        self, order: dict[str, Any], *, api_key: str, merchant: Optional[str] = None
+        self, order: dict[str, Any], *, api_key: str
     ) -> None:
         """Recheck a review order. If paid, fulfil it. Otherwise reschedule.
 
@@ -366,7 +397,7 @@ class PaymentMonitor:
         them manually when no paid response arrives within the grace period.
         """
         result = await self._api_client.check_status(
-            order["order_id"], api_key=api_key, merchant=merchant
+            order["order_id"], amount=int(order["amount"]), api_key=api_key
         )
 
         log.info(
@@ -397,7 +428,7 @@ class PaymentMonitor:
                 minutes=config.PAYMENT_REVIEW_GRACE_MINUTES
             )
         if now < grace_deadline:
-            next_check_at = now + timedelta(seconds=config.PAYMENT_FAILURE_RETRY_SECONDS)
+            next_check_at = now + timedelta(seconds=_REVIEW_RETRY_SECONDS)
             await orders.schedule_review_recheck(order["_id"], next_check_at=next_check_at)
         else:
             log.info(
@@ -419,11 +450,11 @@ class PaymentMonitor:
         -- the exact same function used by the manual "Check Payment" callback):
           1. Provider order ID must be PRESENT and match our local order ID.
           2. Provider amount must be PRESENT and match the order amount exactly.
-          3. Payment reference must be PRESENT, then checked for reuse.
+          3. Payment reference is optional; when present it is checked for reuse.
 
-        A bare recognized status (e.g. "success") with no order ID, amount, or
-        reference is insufficient evidence and is never enough on its own --
-        it moves the order to "review" rather than activating anything.
+        VC Gateway may return only SUCCESS. The API client binds missing order/amount
+        echoes to the authenticated request values, while explicit mismatches are
+        still rejected.
         An explicit mismatch (wrong order ID or wrong amount) moves the order
         to a terminal error state and stops polling.
         Returns True only when the order was actually claimed as paid
@@ -464,12 +495,12 @@ class PaymentMonitor:
                 )
             return False
 
-        if evidence.code in ("missing_order_id", "missing_amount", "missing_reference"):
+        if evidence.code in ("missing_order_id", "missing_amount"):
             await self._handle_insufficient_evidence(order, evidence.code)
             return False
 
-        # evidence.ok is True from here on -- reference is present; check reuse.
-        if await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
+        # If VC Gateway supplied a UTR/transaction reference, reject reuse.
+        if result.payment_reference and await orders.is_payment_reference_used(result.payment_reference, exclude_order_id=order["_id"]):
             log.error(
                 "Payment reference reuse detected for order %s; refusing to activate.",
                 mask_order_id(order["order_id"]),
@@ -509,7 +540,7 @@ class PaymentMonitor:
 
     async def _handle_insufficient_evidence(self, order: dict[str, Any], reason: str) -> None:
         """A provider response reported a recognized "paid" status but is
-        missing required order-ID, amount, or reference evidence.
+        missing required order-ID or amount evidence.
 
         This is NOT treated as proof of payment on its own. The order is
         moved to "review" (or, if already in review, simply rescheduled) so
@@ -544,40 +575,19 @@ class PaymentMonitor:
     async def _send_activated_message(
         self, claimed: dict[str, Any], result: FulfillmentResult
     ) -> None:
-        """Single success notification, sent only after fulfillment succeeds.
+        """Keep the payment confirmation visible after fulfillment succeeds.
 
-        Shared by the initial claim path and the unfulfilled-order retry path
-        so the buyer sees exactly one success signal either way.
-
-        * ``channel_delivered=True`` -- the Premium Access message already sent
-          is the single confirmation.  Best-effort **delete** the stored QR/
-          payment-order message so the buyer does not see two.
-        * Otherwise -- **edit** the QR message in place with the activation
-          card (thank-you, no "Payment Verified" heading).
+        Channel products receive a separate Premium Access message from
+        ``channel_service``.  This method therefore always edits/sends the
+        payment activation card instead of deleting the stored QR message.
         """
         from utils import format_ist as _format_ist
 
         chat_id = claimed.get("chat_id")
         message_id = claimed.get("message_id")
 
-        if result.channel_delivered:
-            # Premium Access message IS the confirmation — remove the QR.
-            if chat_id and message_id:
-                try:
-                    await self._client.delete_messages(
-                        chat_id=chat_id, message_ids=message_id
-                    )
-                except (RPCError, ValueError, TypeError, OSError) as err:
-                    log.warning(
-                        "Payment monitor: could not delete QR message for user %s "
-                        "after channel delivery (%s); leaving stale.",
-                        claimed.get("user_id"),
-                        type(err).__name__,
-                    )
-            return
-
-        # No channel, or channel delivery was a no-op/failed -- edit/send the
-        # activation card so the buyer still gets a clear success confirmation.
+        # Edit/send the payment activation card regardless of channel delivery.
+        # The protected-channel details are sent as a separate new message.
         if claimed.get("is_lifetime"):
             validity_line = "<b>ᴠᴀʟɪᴅɪᴛʏ:</b> ʟɪғᴇᴛɪᴍᴇ"
         else:

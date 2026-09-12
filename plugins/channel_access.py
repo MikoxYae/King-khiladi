@@ -4,7 +4,8 @@ Join request handler
 --------------------
 Triggered when a user sends a join request through a managed invite link.
 Identifies the access record by the invite link URL, verifies the requesting
-user matches the record, and records the join request status.
+user matches the record, records the join request status, and auto-approves
+the entitled buyer so new delivery messages need only one channel button.
 
 Approval callback (chaccess:approve:{access_id})
 -------------------------------------------------
@@ -28,7 +29,12 @@ from pyrogram.errors import RPCError
 from pyrogram.types import CallbackQuery
 
 from database import channel_access as ca
-from services.channel_service import _mask_access_id, _mask_uid, handle_approve_callback
+from services.channel_service import (
+    _mask_access_id,
+    _mask_uid,
+    auto_approve_join_request,
+    handle_approve_callback,
+)
 
 log = logging.getLogger("miko")
 
@@ -103,6 +109,13 @@ async def handle_join_request(client: Client, join_request: Any) -> None:
                 _mask_access_id(access_id),
                 _mask_uid(requesting_user_id),
             )
+
+            # Single-button Premium Access flow: once Telegram reports the
+            # authorized buyer's request, approve it immediately.  No second
+            # "Click Here To Approve" button is required for new messages.
+            refreshed = await ca.get_access_by_id(access_id)
+            if refreshed is not None:
+                await auto_approve_join_request(client, refreshed)
         # Already join_requested or approved — no action needed.
 
     except Exception:  # noqa: BLE001 — must never crash the bot

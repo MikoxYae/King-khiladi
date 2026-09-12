@@ -1,0 +1,22 @@
+President2 - I HAVE PAID / VERIFY immediate-check fix
+
+Observed problem
+- The payment receipt shows ₹1 SUCCESS with the exact bot Order ID.
+- The current Verify callback only arms verification and waits 180 seconds before the first VC Gateway request.
+- That is why tapping the button shows "verification queued" instead of actually checking the paid order.
+
+Fix
+1. First tap on "I HAVE PAID • VERIFY" now performs the first VC Gateway lookup immediately.
+2. The existing atomic check lease is retained, so manual + background checks cannot hit the same order concurrently.
+3. If VC Gateway has not indexed the UPI payment yet (FAILED/PENDING/NOT_FOUND), the order remains recoverable and retries after 15 seconds.
+4. Review/recovery retries remain active (30 seconds).
+5. Latest VC Gateway request semantics are included: order_id first, legacy orer_id only for INVALID/NOT_FOUND.
+6. A provider FAILED response is still NOT treated as proof that the buyer did not pay.
+7. No config.py, API key, UPI ID, product, plan, or MongoDB credentials are changed.
+
+Expected behaviour after patch
+- Pay with exact QR/order ID.
+- Tap "I HAVE PAID • VERIFY".
+- Bot calls VC Gateway on that tap.
+- If gateway already reports SUCCESS, premium/fulfillment happens immediately.
+- If gateway is still indexing the payment, bot tells the user it is not confirmed yet and automatically retries shortly. Do not pay again.

@@ -1,5 +1,10 @@
 """Staff manual premium management: /addpremium, /removepremium, /premiumlist.
 
+Fast forms are supported too: ``/addpremium USER_ID 12 h`` / ``30 d`` / ``2 w`` / ``6 m`` / ``1 y``
+(or compact forms like ``12h`` / ``30d`` / ``6m`` / ``lifetime``) opens the enabled product list and grants on the selected
+product; ``/removepremium USER_ID`` opens the user's active products and
+removes the selected membership.
+
 Lets staff grant or revoke premium access by hand (e.g. off-platform
 payments, goodwill grants, support corrections) without creating a fake
 payment order. Reuses the exact same primitives the real payment flow
@@ -41,6 +46,7 @@ Security model
 """
 
 import logging
+import re
 import secrets
 from typing import Any, Optional
 
@@ -74,6 +80,31 @@ _EXPIRED_ALERT = "ᴛʜɪs ᴀᴄᴛɪᴏɴ ʜᴀs ᴇxᴘɪʀᴇᴅ ᴏʀ ᴡ�
 _PAGE_SIZE = 8
 
 
+def _duration_label_from_input(raw: str, duration_days, is_lifetime: bool) -> str:
+    """Keep the exact unit the staff typed for user-facing messages."""
+    if is_lifetime:
+        return "Lifetime"
+    cleaned = re.sub(r"\s+", "", (raw or "").strip().lower())
+    match = re.match(r"^(\d+)([a-z]+)$", cleaned)
+    if not match:
+        return format_manual_duration_label(duration_days, is_lifetime)
+    amount = int(match.group(1))
+    unit = match.group(2)
+    if unit in {"h", "hr", "hrs", "hour", "hours"}:
+        name = "Hour" if amount == 1 else "Hours"
+    elif unit in {"d", "day", "days"}:
+        name = "Day" if amount == 1 else "Days"
+    elif unit in {"w", "week", "weeks"}:
+        name = "Week" if amount == 1 else "Weeks"
+    elif unit in {"m", "mo", "mon", "month", "months"}:
+        name = "Month" if amount == 1 else "Months"
+    elif unit in {"y", "yr", "yrs", "year", "years"}:
+        name = "Year" if amount == 1 else "Years"
+    else:
+        return format_manual_duration_label(duration_days, is_lifetime)
+    return f"{amount} {name}"
+
+
 def _cancel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="premium:flow:cancel")]])
 
@@ -99,6 +130,85 @@ async def cmd_addpremium(client: Client, message: Message) -> None:
         return
     if not await is_staff(user.id):
         await message.reply_text(f"<b>{_STAFF_ONLY_ALERT}</b>")
+        return
+
+    # Fast staff syntax:
+    #   /addpremium 6466077957 12 h
+    #   /addpremium 6466077957 30 d
+    #   /addpremium 6466077957 2 w
+    #   /addpremium 6466077957 6 m
+    #   /addpremium 6466077957 1 y
+    #   /addpremium 6466077957 lifetime
+    #
+    # With the fast syntax the duration is already known, so the bot shows
+    # every enabled Settings > Premium product immediately. Tapping a product
+    # grants it in that same click and runs the normal channel-delivery helper.
+    # The old no-argument guided flow is preserved unchanged.
+    args = list(message.command or [])[1:]
+    if args:
+        if len(args) < 2:
+            await message.reply_text(
+                "<b>ᴜsᴀɢᴇ</b>\n\n"
+                "<code>/addpremium USER_ID 12 h</code>\n"
+                "<code>/addpremium USER_ID 30 d</code>\n"
+                "<code>/addpremium USER_ID 2 w</code>\n"
+                "<code>/addpremium USER_ID 6 m</code>\n"
+                "<code>/addpremium USER_ID 1 y</code>\n"
+                "<code>/addpremium USER_ID lifetime</code>"
+            )
+            return
+
+        target_user_id = parse_positive_user_id(args[0])
+        # Joining the remaining tokens deliberately supports both `30 d` and
+        # `30d` without weakening the canonical duration parser.
+        raw_duration = "".join(args[1:])
+        parsed = parse_manual_duration(raw_duration)
+        if target_user_id is None or parsed is None:
+            await message.reply_text(
+                "<b>ɪɴᴠᴀʟɪᴅ ᴜsᴇʀ ɪᴅ ᴏʀ ᴅᴜʀᴀᴛɪᴏɴ.</b>\n\n"
+                "ᴜsᴇ <code>12 h</code>, <code>30 d</code>, <code>2 w</code>, "
+                "<code>6 m</code>, <code>1 y</code>, ᴏʀ <code>lifetime</code>."
+            )
+            return
+
+        duration_days, is_lifetime = parsed
+        duration_label = _duration_label_from_input(raw_duration, duration_days, is_lifetime)
+        products = await _catalog.list_enabled_products()
+        if not products:
+            await message.reply_text(
+                "<b>ɴᴏ ᴇɴᴀʙʟᴇᴅ ᴘʀᴏᴅᴜᴄᴛs ᴀᴠᴀɪʟᴀʙʟᴇ.</b>\n\n"
+                "ᴀᴅᴅ ᴀ ᴘʀᴏᴅᴜᴄᴛ ɪɴ sᴇᴛᴛɪɴɢs ғɪʀsᴛ."
+            )
+            return
+
+        rows = [
+            [InlineKeyboardButton(product["name"], callback_data=f"premium:add:pick:{product['code']}")]
+            for product in products
+        ]
+        rows.append([InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="premium:flow:cancel")])
+
+        sent = await message.reply_text(
+            "<b>ᴀᴅᴅ ᴘʀᴇᴍɪᴜᴍ</b>\n\n"
+            f"<b>ᴜsᴇʀ:</b> <code>{target_user_id}</code>\n"
+            f"<b>ᴅᴜʀᴀᴛɪᴏɴ:</b> {safe_text(duration_label)}\n\n"
+            "sᴇʟᴇᴄᴛ ᴛʜᴇ ᴘʀᴏᴅᴜᴄᴛ ᴛᴏ ɢʀᴀɴᴛ:",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        await start_session(
+            user.id,
+            flow="addpremium",
+            step="awaiting_product",
+            menu_chat_id=sent.chat.id,
+            menu_message_id=sent.id,
+            return_view="premium_manual_cancel",
+            data={
+                "target_user_id": target_user_id,
+                "duration_days": duration_days,
+                "is_lifetime": is_lifetime,
+                "duration_label": duration_label,
+                "fast_mode": True,
+            },
+        )
         return
 
     sent = await message.reply_text(
@@ -172,7 +282,8 @@ async def handle_addpremium_text_input(client: Client, message: Message, session
         return
 
     if step == "awaiting_duration":
-        parsed = parse_manual_duration(message.text or "")
+        raw_duration = message.text or ""
+        parsed = parse_manual_duration(raw_duration)
         await delete_user_input(message)
         if parsed is None:
             await edit_session_menu(
@@ -180,8 +291,8 @@ async def handle_addpremium_text_input(client: Client, message: Message, session
                 session,
                 caption_or_text=(
                     "<b>ɪɴᴠᴀʟɪᴅ ᴅᴜʀᴀᴛɪᴏɴ.</b>\n\n"
-                    "sᴇɴᴅ ᴇ.ɢ. <code>30d</code>, <code>2w</code>, <code>6m</code>, <code>1y</code>, "
-                    "ᴏʀ <code>lifetime</code>, ᴏʀ /cancel."
+                    "sᴇɴᴅ ᴇ.ɢ. <code>12h</code>, <code>30d</code>, <code>2w</code>, "
+                    "<code>6m</code>, <code>1y</code>, ᴏʀ <code>lifetime</code>, ᴏʀ /cancel."
                 ),
                 keyboard=_cancel_keyboard(),
                 fallback_user_id=staff_id,
@@ -189,15 +300,17 @@ async def handle_addpremium_text_input(client: Client, message: Message, session
             return
 
         duration_days, is_lifetime = parsed
+        duration_label = _duration_label_from_input(raw_duration, duration_days, is_lifetime)
         data = dict(session.get("data") or {})
         data["duration_days"] = duration_days
         data["is_lifetime"] = is_lifetime
+        data["duration_label"] = duration_label
         action_id = secrets.token_hex(4)
         data["action_id"] = action_id
 
         await update_session(staff_id, step="confirm", data=data)
 
-        duration_label = format_manual_duration_label(duration_days, is_lifetime)
+        duration_label = data.get("duration_label") or format_manual_duration_label(duration_days, is_lifetime)
         await edit_session_menu(
             client,
             session,
@@ -261,13 +374,25 @@ async def premium_add_pick_callback(client: Client, callback_query: CallbackQuer
     data["product_code"] = product["code"]
     data["product_name"] = product["name"]
 
+    # Fast `/addpremium USER_ID DURATION` mode: the duration came from the
+    # command already, so selecting a product is the final grant action.
+    # Clear the session before mutating for replay/double-click safety, then
+    # reuse the exact same grant + channel-delivery implementation below.
+    if data.get("fast_mode") and "duration_days" in data:
+        action_id = secrets.token_hex(4)
+        data["action_id"] = action_id
+        await clear_session(staff_id)
+        await safe_answer_callback(callback_query, "ᴘʀᴏᴄᴇssɪɴɢ…")
+        await _execute_addpremium(client, message, staff_id, data)
+        return
+
     await update_session(staff_id, step="awaiting_duration", data=data)
     await safe_answer_callback(callback_query)
     try:
         await message.edit_text(
             f"<b>ᴀᴅᴅ ᴘʀᴇᴍɪᴜᴍ — {safe_text(product['name'])}</b>\n\n"
-            "sᴇɴᴅ ᴛʜᴇ ᴅᴜʀᴀᴛɪᴏɴ, ᴇ.ɢ. <code>30d</code>, <code>2w</code>, <code>6m</code>, <code>1y</code>, "
-            "ᴏʀ <code>lifetime</code>, ᴏʀ /cancel.",
+            "sᴇɴᴅ ᴛʜᴇ ᴅᴜʀᴀᴛɪᴏɴ, ᴇ.ɢ. <code>12h</code>, <code>30d</code>, <code>2w</code>, "
+            "<code>6m</code>, <code>1y</code>, ᴏʀ <code>lifetime</code>, ᴏʀ /cancel.",
             reply_markup=_cancel_keyboard(),
         )
     except RPCError:
@@ -341,7 +466,7 @@ async def _execute_addpremium(client: Client, message: Message, staff_id: int, d
             pass
         return
 
-    duration_label = format_manual_duration_label(duration_days, is_lifetime)
+    duration_label = data.get("duration_label") or format_manual_duration_label(duration_days, is_lifetime)
     expiry_label = "ʟɪғᴇᴛɪᴍᴇ" if membership.get("is_lifetime") else format_ist(membership.get("expires_at"))
 
     channel_status = "ɴᴏ ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴇᴅ ғᴏʀ ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ."
@@ -419,6 +544,65 @@ async def cmd_removepremium(client: Client, message: Message) -> None:
         return
     if not await is_staff(user.id):
         await message.reply_text(f"<b>{_STAFF_ONLY_ALERT}</b>")
+        return
+
+    # Fast staff syntax: `/removepremium USER_ID`. It shows only that user's
+    # currently-active products; tapping one immediately removes that product
+    # and runs the normal channel-revoke path. The old guided flow remains.
+    args = list(message.command or [])[1:]
+    if args:
+        if len(args) != 1:
+            await message.reply_text("<b>ᴜsᴀɢᴇ:</b> <code>/removepremium USER_ID</code>")
+            return
+        target_user_id = parse_positive_user_id(args[0])
+        if target_user_id is None:
+            await message.reply_text("<b>ɪɴᴠᴀʟɪᴅ ᴜsᴇʀ ɪᴅ.</b>\n\n<code>/removepremium USER_ID</code>")
+            return
+
+        memberships = await _memberships.list_memberships(target_user_id)
+        active = [m for m in memberships if _memberships.is_active(m)]
+        if not active:
+            await message.reply_text(
+                f"<b>ᴜsᴇʀ</b> <code>{target_user_id}</code> <b>ʜᴀs ɴᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴍᴇᴍʙᴇʀsʜɪᴘs.</b>"
+            )
+            return
+
+        rows: list[list[InlineKeyboardButton]] = []
+        for membership in active:
+            product = await _catalog.get_product_by_id(membership["product_id"])
+            code = product["code"] if product else ""
+            if not code:
+                continue
+            name = product["name"] if product else "?"
+            expiry_label = "Lifetime" if membership.get("is_lifetime") else format_ist(membership.get("expires_at"))
+            rows.append([
+                InlineKeyboardButton(
+                    f"{name} — {expiry_label}",
+                    callback_data=f"premium:remove:pick:{code}",
+                )
+            ])
+
+        if not rows:
+            await message.reply_text(
+                f"<b>ᴜsᴇʀ</b> <code>{target_user_id}</code> <b>ʜᴀs ɴᴏ ʀᴇᴍᴏᴠᴀʙʟᴇ ᴘʀᴇᴍɪᴜᴍ ᴍᴇᴍʙᴇʀsʜɪᴘs.</b>"
+            )
+            return
+
+        rows.append([InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="premium:flow:cancel")])
+        sent = await message.reply_text(
+            f"<b>ʀᴇᴍᴏᴠᴇ ᴘʀᴇᴍɪᴜᴍ ғᴏʀ</b> <code>{target_user_id}</code>\n\n"
+            "sᴇʟᴇᴄᴛ ᴛʜᴇ ᴘʀᴏᴅᴜᴄᴛ ᴛᴏ ʀᴇᴍᴏᴠᴇ:",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        await start_session(
+            user.id,
+            flow="removepremium",
+            step="awaiting_product",
+            menu_chat_id=sent.chat.id,
+            menu_message_id=sent.id,
+            return_view="premium_manual_cancel",
+            data={"target_user_id": target_user_id, "fast_mode": True},
+        )
         return
 
     sent = await message.reply_text(
@@ -552,6 +736,15 @@ async def premium_remove_pick_callback(client: Client, callback_query: CallbackQ
     data["product_name"] = product["name"]
     action_id = secrets.token_hex(4)
     data["action_id"] = action_id
+
+    # Fast `/removepremium USER_ID` mode: selecting an active product is the
+    # requested removal action. Reuse the same idempotent membership removal
+    # and channel-revoke implementation used by the confirmed guided flow.
+    if data.get("fast_mode"):
+        await clear_session(staff_id)
+        await safe_answer_callback(callback_query, "ᴘʀᴏᴄᴇssɪɴɢ…")
+        await _execute_removepremium(client, message, staff_id, data)
+        return
 
     await update_session(staff_id, step="confirm", data=data)
 

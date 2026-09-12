@@ -5,9 +5,10 @@ This module handles the complete lifecycle of a channel access entitlement:
 1.  Admin configures a product's access channel (validation).
 2.  After premium activation, a channel access record is created and the
     user receives a one-time delivery message (deliver_channel_access).
-3.  The user sends a join request; the bot records it.
-4.  The user clicks "Click Here To Approve"; the bot approves
-    (handle_approve_callback).
+3.  The buyer taps the single channel button and sends a join request.
+4.  The bot verifies the entitlement and auto-approves that exact buyer.
+    The old manual approval callback remains only for already-sent legacy
+    messages.
 
 Design rules enforced here:
 - No global channel setting; channel always comes from the product snapshot.
@@ -545,29 +546,75 @@ async def _deliver_link_and_message(
         )
         return False
 
-    support_url = _settings_db.build_support_url(settings_doc)
-    expiry_text = "ʟɪғᴇᴛɪᴍᴇ" if is_lifetime else format_ist(expires_at)
+    # Build the post-payment access card from the immutable order snapshot.
+    # This restores the buyer-facing details that must accompany the channel
+    # button: purchased amount/duration, activation time and final membership
+    # expiry.  On a retry, cycle_order_id still points to the same paid order,
+    # so the message remains deterministic and does not depend on a live plan.
+    order_doc = None
+    cycle_order_id = record.get("cycle_order_id")
+    if cycle_order_id:
+        try:
+            from database import orders as _orders_db
+            order_doc = await _orders_db.get_order_by_order_id(cycle_order_id)
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "channel_service: could not load order snapshot for access %s; "
+                "using access-record fallbacks.",
+                _mask_access_id(access_id),
+            )
 
-    text = (
-        "<b>ᴛʜᴀɴᴋ ʏᴏᴜ</b>\n\n"
-        "<b>ᴘʀᴇᴍɪᴜᴍ ᴀᴄᴄᴇss</b>\n\n"
-        f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(product_name)}\n"
-        f"<b>ᴘʟᴀɴ:</b> {safe_text(plan_name)}\n"
-        f"<b>ᴠᴀʟɪᴅ ᴜɴᴛɪʟ:</b> {safe_text(expiry_text)}\n\n"
-        "ᴏᴘᴇɴ ᴛʜᴇ ᴄʜᴀɴɴᴇʟ ʟɪɴᴋ ᴀɴᴅ sᴇɴᴅ ᴀ ᴊᴏɪɴ ʀᴇϙᴜᴇsᴛ.\n\n"
-        "ᴀғᴛᴇʀ sᴇɴᴅɪɴɢ ᴛʜᴇ ᴊᴏɪɴ ʀᴇϙᴜᴇsᴛ, ʀᴇᴛᴜʀɴ ʜᴇʀᴇ ᴀɴᴅ ᴘʀᴇss "
-        "<b>ᴄʟɪᴄᴋ ʜᴇʀᴇ ᴛᴏ ᴀᴘᴘʀᴏᴠᴇ</b>."
+    amount = order_doc.get("amount") if order_doc else None
+    duration_days = order_doc.get("duration_days") if order_doc else None
+    activated_at = (
+        (order_doc.get("paid_at") if order_doc else None)
+        or (order_doc.get("fulfilled_at") if order_doc else None)
+        or record.get("cycle_started_at")
+        or record.get("membership_started_at")
+        or datetime.now(timezone.utc)
+    )
+    order_id_text = (
+        (order_doc.get("order_id") if order_doc else None)
+        or cycle_order_id
+        or "-"
     )
 
+    channel_title = record.get("channel_title") or str(channel_id)
+    expiry_text = "ʟɪғᴇᴛɪᴍᴇ" if is_lifetime else format_ist(expires_at)
+    duration_text = (
+        "ʟɪғᴇᴛɪᴍᴇ"
+        if is_lifetime
+        else f"{duration_days} ᴅᴀʏs" if duration_days is not None else "-"
+    )
+    amount_text = f"₹{amount}" if amount is not None else "-"
+    activated_text = format_ist(activated_at)
+
+    details = "\n".join([
+        f"<b>ᴄʜᴀɴɴᴇʟ:</b> {safe_text(channel_title)}",
+        f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(product_name)}",
+        f"<b>ᴘʟᴀɴ:</b> {safe_text(plan_name)}",
+        f"<b>ᴀᴍᴏᴜɴᴛ:</b> {safe_text(amount_text)}",
+        f"<b>ᴅᴜʀᴀᴛɪᴏɴ:</b> {safe_text(duration_text)}",
+        f"<b>ᴀᴄᴛɪᴠᴀᴛᴇᴅ:</b> {safe_text(activated_text)}",
+        f"<b>ᴇxᴘɪʀᴇs:</b> {safe_text(expiry_text)}",
+        f"<b>ᴏʀᴅᴇʀ ɪᴅ:</b> {safe_text(order_id_text)}",
+    ])
+
+    text = (
+        "<b>ᴘʀᴇᴍɪᴜᴍ ᴀᴄᴛɪᴠᴀᴛᴇᴅ</b>\n\n"
+        "<blockquote>" + details + "</blockquote>\n\n"
+        "<b>ʏᴏᴜʀ ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ɪs ʀᴇᴀᴅʏ.</b>\n"
+        "ᴛᴀᴘ ᴛʜᴇ ʙᴜᴛᴛᴏɴ ʙᴇʟᴏᴡ ᴛᴏ ᴏᴘᴇɴ ʏᴏᴜʀ ᴄʜᴀɴɴᴇʟ."
+    )
+
+    # New deliveries intentionally expose only the configured channel button.
+    # The join-request itself is auto-approved for the entitled user by the
+    # ChatJoinRequest handler, so the old second approval button is no longer
+    # required.  The old callback handler remains in the project for backward
+    # compatibility with already-sent messages.
     buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=link_url)],
-        [InlineKeyboardButton(
-            "ᴄʟɪᴄᴋ ʜᴇʀᴇ ᴛᴏ ᴀᴘᴘʀᴏᴠᴇ",
-            callback_data=f"chaccess:approve:{access_id}",
-        )],
+        [InlineKeyboardButton("ʏᴏᴜʀ ᴄʜᴀɴɴᴇʟ", url=link_url)],
     ]
-    if support_url:
-        buttons.append([InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", url=support_url)])
 
     try:
         msg = await client.send_message(
@@ -668,6 +715,85 @@ async def _create_invite_link(
 def _mask_uid(user_id: int) -> str:
     s = str(user_id)
     return f"****{s[-4:]}" if len(s) >= 4 else "****"
+
+
+# ---------------------------------------------------------------------------
+# Automatic join-request approval for the single-button access flow
+# ---------------------------------------------------------------------------
+
+async def auto_approve_join_request(client: Client, record: dict[str, Any]) -> bool:
+    """Approve an authorized buyer's join request immediately.
+
+    New Premium Access messages contain only one URL button.  Telegram still
+    emits a join request because the managed invite uses
+    ``creates_join_request=True``; this helper validates that the matching
+    premium membership is still active and approves that request without a
+    second callback button.
+
+    Returns True once the record is marked approved.  Old messages with the
+    manual approval button continue to work through ``handle_approve_callback``.
+    """
+    from database import memberships as _memberships
+    from pyrogram.errors import UserAlreadyParticipant
+
+    access_id: str = record["access_id"]
+    user_id: int = record["user_id"]
+    channel_id: int = record["channel_id"]
+
+    membership = await _memberships.get_membership(user_id, record["product_id"])
+    if membership is None or not _memberships.is_active(membership):
+        log.info(
+            "channel_service: not auto-approving expired access %s for user %s.",
+            _mask_access_id(access_id),
+            _mask_uid(user_id),
+        )
+        return False
+
+    try:
+        await client.approve_chat_join_request(channel_id, user_id)
+    except UserAlreadyParticipant:
+        pass
+    except FloodWait as fw:
+        import asyncio as _asyncio
+
+        wait = min(fw.value, _MAX_FLOOD_WAIT)
+        await _asyncio.sleep(wait)
+        try:
+            await client.approve_chat_join_request(channel_id, user_id)
+        except UserAlreadyParticipant:
+            pass
+        except (RPCError, ValueError, TypeError, OSError) as exc:
+            log.warning(
+                "channel_service: auto approval retry failed for access %s (%s).",
+                _mask_access_id(access_id),
+                type(exc).__name__,
+            )
+            return False
+    except (ChatAdminRequired, PeerIdInvalid) as exc:
+        await ca.mark_permission_error(
+            access_id, reason=f"Auto approval permission error: {type(exc).__name__}"
+        )
+        log.warning(
+            "channel_service: auto approval permission error for access %s (%s).",
+            _mask_access_id(access_id),
+            type(exc).__name__,
+        )
+        return False
+    except (RPCError, ValueError, TypeError, OSError) as exc:
+        log.warning(
+            "channel_service: auto approval failed for access %s (%s).",
+            _mask_access_id(access_id),
+            type(exc).__name__,
+        )
+        return False
+
+    await ca.mark_approved(access_id)
+    log.info(
+        "channel_service: access %s auto-approved for user %s.",
+        _mask_access_id(access_id),
+        _mask_uid(user_id),
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------

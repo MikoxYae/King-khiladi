@@ -51,6 +51,10 @@ def _orders():
 
 
 def _new_order_id(amount: int, user_id: int) -> str:
+    """Generate the same payment reference format used by the working
+    Shortner-Limit bot so VC Gateway sees the exact value that is also sent
+    in the UPI ``tn``/``tr`` fields.
+    """
     timestamp = int(time.time())
     rand = secrets.token_hex(2).upper()
     return f"{config.ORDER_PREFIX}-{amount}-{user_id}-{timestamp}-{rand}"
@@ -130,7 +134,16 @@ async def create_order(*, user_id: int, product: dict[str, Any], plan: dict[str,
             "updated_at": now,
             "expires_at": expires_at,
             "paid_at": None,
-            "next_check_at": now + timedelta(seconds=15),
+            # IMPORTANT: do not query VC Gateway before the buyer has paid.
+            # VC Gateway's dashboard records a lookup as a FAILED ₹0 transaction
+            # when an order is checked before the UPI credit exists.  That can
+            # poison the provider-side order record and make a later real payment
+            # look permanently failed.  New orders therefore stay "unarmed" for
+            # background verification.  The first automatic provider check is
+            # the final check at QR expiry; pressing Check Payment after paying
+            # arms normal 15-second background retries immediately.
+            "verification_started": False,
+            "next_check_at": expires_at,
             "check_attempts": 0,
             # consecutive_errors tracks only transport/API errors (not valid
             # provider responses). Reset to 0 after any valid response
@@ -189,12 +202,59 @@ async def set_qr_message(order_object_id: ObjectId, *, chat_id: int, message_id:
         raise RuntimeError("Failed to store payment message reference.") from error
 
 
+async def arm_verification_after_payment(
+    order_object_id: ObjectId,
+    *,
+    next_check_at: datetime,
+) -> bool:
+    """Arm provider verification after the buyer says payment is complete.
+
+    This intentionally does *not* contact VC Gateway.  It only persists a
+    not-before timestamp so the background monitor performs the first lookup
+    after a short settlement/indexing buffer.  Repeated button taps cannot
+    pull that timestamp earlier.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        result = await _orders().update_one(
+            {
+                "_id": order_object_id,
+                "status": "pending",
+                "verification_started": {"$ne": True},
+            },
+            {
+                "$set": {
+                    "verification_started": True,
+                    "buyer_confirmed_paid_at": now,
+                    "next_check_at": next_check_at,
+                    "last_checked_at": None,
+                    "updated_at": now,
+                }
+            },
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to arm payment verification.") from error
+    return result.modified_count > 0
+
+
 async def list_due_pending_orders(limit: int = 50) -> list[dict[str, Any]]:
-    """Pending, non-expired orders whose next scheduled check is due now."""
+    """Armed pending orders whose next provider check is due now.
+
+    A freshly-created order is deliberately *not* armed.  VC Gateway must not
+    be queried before the buyer pays; the order becomes armed only after the
+    buyer presses Check Payment (``try_acquire_check_lease``), after which the
+    monitor can retry automatically.  Orders that are never manually checked
+    still receive one automatic provider check at QR expiry.
+    """
     now = datetime.now(timezone.utc)
     try:
         cursor = _orders().find(
-            {"status": "pending", "next_check_at": {"$lte": now}, "expires_at": {"$gt": now}}
+            {
+                "status": "pending",
+                "verification_started": True,
+                "next_check_at": {"$lte": now},
+                "expires_at": {"$gt": now},
+            }
         ).limit(limit)
         return await cursor.to_list(length=limit)
     except PyMongoError as error:
@@ -308,6 +368,56 @@ async def schedule_review_recheck(
         raise RuntimeError("Failed to schedule review recheck.") from error
 
 
+async def requeue_recent_expired_orders(*, max_age_hours: int, limit: int = 20) -> int:
+    """Requeue recently expired orders once for delayed VC Gateway recovery.
+
+    Older President2 builds stopped checking an order immediately after its
+    short QR timer elapsed. VC Gateway can report a successful payment a little
+    later, so a real payment could be left as ``expired`` forever.  On startup/
+    monitor ticks we move each *recent* expired order to ``review`` exactly once
+    and let the normal authenticated gateway verification decide whether it was
+    actually paid.  No order is marked paid by this function.
+    """
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=max(1, int(max_age_hours)))
+    try:
+        docs = await (
+            _orders()
+            .find(
+                {
+                    "status": "expired",
+                    "created_at": {"$gte": cutoff},
+                    "auto_recovery_attempted": {"$ne": True},
+                },
+                {"_id": 1},
+            )
+            .sort("created_at", -1)
+            .limit(max(1, int(limit)))
+            .to_list(length=max(1, int(limit)))
+        )
+        ids = [doc["_id"] for doc in docs]
+        if not ids:
+            return 0
+        result = await _orders().update_many(
+            {"_id": {"$in": ids}, "status": "expired"},
+            {
+                "$set": {
+                    "status": "review",
+                    "last_error_type": "auto_recovery_after_expiry",
+                    "next_check_at": now,
+                    "last_checked_at": None,
+                    "updated_at": now,
+                    "review_started_at": now,
+                    "review_deadline_at": now + timedelta(minutes=config.PAYMENT_REVIEW_GRACE_MINUTES),
+                    "auto_recovery_attempted": True,
+                }
+            },
+        )
+        return int(result.modified_count)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to requeue recent expired payment orders.") from error
+
+
 async def mark_expired(order_object_id: ObjectId) -> bool:
     """Atomically move a still-pending order to expired. Returns False if it
     was already claimed (paid) by a concurrent check -- callers must treat
@@ -405,8 +515,10 @@ async def move_failed_to_review_for_recheck(
         result = await _orders().update_one(
             {
                 "_id": order_object_id,
-                "status": "failed",
-                "provider_status": "txn_failure",
+                "$or": [
+                    {"status": "expired"},
+                    {"status": "failed", "provider_status": "txn_failure"},
+                ],
             },
             {"$set": {
                 "status": "review",
@@ -448,7 +560,7 @@ async def mark_as_order_mismatch(order_object_id: ObjectId) -> bool:
     Stop polling -- this order requires staff review."""
     try:
         result = await _orders().update_one(
-            {"_id": order_object_id, "status": {"$in": ["pending", "review"]}},
+            {"_id": order_object_id, "status": {"$in": ["pending", "review", "expired"]}},
             {"$set": {
                 "status": "order_mismatch",
                 "last_error_type": "order_id_mismatch",
@@ -464,7 +576,7 @@ async def mark_as_amount_mismatch(order_object_id: ObjectId) -> bool:
     """Mark an order where the provider amount did not match. Stop polling."""
     try:
         result = await _orders().update_one(
-            {"_id": order_object_id, "status": {"$in": ["pending", "review"]}},
+            {"_id": order_object_id, "status": {"$in": ["pending", "review", "expired"]}},
             {"$set": {
                 "status": "amount_mismatch",
                 "last_error_type": "amount_mismatch",
@@ -547,7 +659,7 @@ async def claim_as_paid(
 
     try:
         return await _orders().find_one_and_update(
-            {"_id": order_object_id, "status": {"$in": ["pending", "review"]}},
+            {"_id": order_object_id, "status": {"$in": ["pending", "review", "expired"]}},
             {"$set": fields},
             return_document=ReturnDocument.AFTER,
         )
@@ -591,7 +703,7 @@ async def try_acquire_check_lease(order_object_id: ObjectId) -> bool:
     This prevents a manual button press and the background monitor from
     running two provider checks on the same order concurrently.
 
-    Works for both ``pending`` and ``review`` status orders.
+    Works for ``pending``, ``review`` and recoverable ``expired`` orders.
     """
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=MANUAL_CHECK_RATE_LIMIT_SECONDS)
@@ -599,13 +711,17 @@ async def try_acquire_check_lease(order_object_id: ObjectId) -> bool:
         result = await _orders().update_one(
             {
                 "_id": order_object_id,
-                "status": {"$in": ["pending", "review"]},
+                "status": {"$in": ["pending", "review", "expired"]},
                 "$or": [
                     {"last_checked_at": None},
                     {"last_checked_at": {"$lte": cutoff}},
                 ],
             },
-            {"$set": {"last_checked_at": now, "updated_at": now}},
+            {"$set": {
+                "last_checked_at": now,
+                "verification_started": True,
+                "updated_at": now,
+            }},
         )
     except PyMongoError as error:
         raise RuntimeError("Failed to acquire check lease.") from error

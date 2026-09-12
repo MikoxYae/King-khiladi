@@ -1,0 +1,22 @@
+President2 - Premium Channel Access Restore Fix
+
+Restored buyer flow:
+1. Verified payment keeps the payment/premium confirmation visible.
+2. A separate new Premium Activated channel-access message is sent.
+3. The new message shows Channel, Product, Plan, Amount, Duration, Activated, Expires, and Order ID.
+4. The new message has exactly one buyer-facing button: YOUR CHANNEL.
+5. The invite remains entitlement-bound. When the exact paid user sends the Telegram join request, the bot auto-approves it. Legacy approval callbacks remain supported for old messages.
+6. Existing immediate VC Gateway verification behavior in plugins/buy.py and services/payment_monitor.py is preserved.
+
+Files:
+- plugins/buy.py
+- plugins/channel_access.py
+- services/payment_monitor.py
+- services/channel_service.py
+
+Validation performed locally:
+- python3 -m py_compile: PASS (all 4 changed Python files)
+- python3 -m compileall: PASS in merged President2 tree
+- static assertions for immediate VC check, separate payment confirmation, detailed access card, and single YOUR CHANNEL button: PASS
+
+No config.py, API key, UPI ID, plans, products, MongoDB data, or channel settings are modified by this patch.

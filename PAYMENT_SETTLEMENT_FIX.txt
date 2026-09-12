@@ -1,0 +1,23 @@
+President2 VC Gateway settlement/indexing fix
+
+Observed evidence
+- UPI receipt can show SUCCESS with the exact order ID while VC Gateway still shows FAILED/₹0 for an immediate lookup.
+- The supplied VC Gateway recording confirms the documented verification request is GET payment_api.php with api_key + order_id + amount.
+- The Shortner-Limit reference uses the same UPI fields (pa, pn, am, cu, tn, tr) and the same GET endpoint.
+
+Changes
+1. A fresh QR still does not query VC Gateway before payment.
+2. First tap on "I HAVE PAID • VERIFY" only arms verification; it does NOT immediately call VC Gateway.
+3. First provider lookup is delayed by 180 seconds to allow UPI/VC Gateway indexing.
+4. Repeated button taps cannot pull the first lookup earlier.
+5. FAILED/PENDING/NOT_FOUND remain recoverable and are retried every 60 seconds; they do not ask the buyer to pay again.
+6. GET request semantics match the Shortner-Limit reference: order_id first; orer_id fallback only for invalid/not-found.
+7. UPI URI construction matches the reference quoting and includes both tn and tr with the exact order ID.
+8. config.py is not part of this patch.
+
+Verification
+- python3 -m compileall -q . : PASS
+- pytest -q : 12 passed
+
+Important
+Do not make another payment for an already-paid order. Let the queued verifier recheck the same order.

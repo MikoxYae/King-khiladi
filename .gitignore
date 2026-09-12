@@ -19,3 +19,5 @@ env/
 
 .DS_Store
 Thumbs.db
+*.pyc
+*.log
