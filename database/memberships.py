@@ -408,3 +408,27 @@ async def get_user_stats() -> dict[str, int]:
     premium = await get_active_membership_user_count()
     normal = max(total - premium, 0)
     return {"total": total, "premium": premium, "normal": normal}
+
+
+
+async def iter_active_memberships_for_product(product_id: ObjectId):
+    """Yield every currently-active membership for one product.
+
+    Streaming iterator used by channel replacement so there is no arbitrary
+    cap on how many existing paid users receive the replacement channel.
+    """
+    now = datetime.now(timezone.utc)
+    query = {
+        "product_id": product_id,
+        "status": "active",
+        "$or": [
+            {"is_lifetime": True},
+            {"expires_at": {"$gt": now}},
+        ],
+    }
+    try:
+        cursor = _memberships().find(query).sort("_id", 1)
+        async for document in cursor:
+            yield document
+    except PyMongoError as error:
+        raise RuntimeError("Failed to iterate active product memberships.") from error

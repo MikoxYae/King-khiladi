@@ -12,7 +12,7 @@ A Telegram selling bot built with Python and Pyrogram, designed to run on a Linu
 ## Project structure
 
 ```
-President/
+Satyam/
 ├── miko.py                    Application entry point; also owns the payment monitor lifecycle
 ├── config.py                  Environment-based configuration and validation
 ├── utils.py                   Shared helpers (safe mention/text, masking, owner/maintenance checks)
@@ -119,8 +119,8 @@ python3 miko.py
 sudo apt update
 sudo apt install -y python3 python3-pip python3-venv git
 
-git clone https://github.com/MikoxYae/President.git
-cd President
+git clone -b main https://github.com/MikoxYae/Satyam.git
+cd Satyam
 
 python3 -m venv venv
 source venv/bin/activate
@@ -146,9 +146,9 @@ After=network.target
 [Service]
 Type=simple
 User=your-linux-user
-WorkingDirectory=/path/to/President
-EnvironmentFile=/path/to/President/.env
-ExecStart=/path/to/President/venv/bin/python3 miko.py
+WorkingDirectory=/path/to/Satyam
+EnvironmentFile=/path/to/Satyam/.env
+ExecStart=/path/to/Satyam/venv/bin/python3 miko.py
 Restart=on-failure
 RestartSec=5
 
@@ -156,7 +156,7 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-Replace `your-linux-user` and `/path/to/President` with your actual values, then run:
+Replace `your-linux-user` and `/path/to/Satyam` with your actual values, then run:
 
 ```
 sudo systemctl daemon-reload
@@ -205,6 +205,17 @@ Settings > Start Manager lets staff fully customize the `/start` screen without 
 - **Buttons** - add, edit, remove, enable/disable, and reorder buttons. Each button targets one of: **Buy** (opens the product list), **Help**, a specific **Product**, a specific **Product's Demo**, or a custom **URL**. A Settings button is always shown to staff and cannot be removed or edited from this list.
 - **Safety** - if a button's target product (or that product's demo) is later disabled, deleted, or never existed, the button is silently omitted from the rendered screen instead of producing a broken or crashing button. If no custom configuration exists at all, `/start` reproduces the original hardcoded Buy/Help behavior exactly.
 
+## Premium product posters, details, and channel replacement
+
+Each Premium product can now have its own buyer-facing poster and details from **Settings > Premium > Manage Products > Product**.
+
+- **Select Page Poster** changes the poster shown before the buyer chooses a premium channel; Reset Poster falls back to `BUY_PIC`.
+- **Set Poster** stores the Telegram photo `file_id`; selecting that product swaps the Buy card to the product-specific poster.
+- **Edit Details** stores plain text. Blank lines create separate native Telegram quote blocks on the buyer screen.
+- **Preview** shows the exact buyer layout without creating an order.
+- Plan buttons use a readable `Plan - ₹Price (Duration)` format and checkout remains **UPI-only**.
+- **Channel replacement / backup recovery:** if the current premium channel is banned or replaced, set the new channel in **Access Channel**. Every still-active premium buyer for that product is automatically synchronized to the new channel without buying again. An immediate sync starts after the change, and the background channel sweep also reconciles periodically so a restart cannot permanently miss users.
+
 ## Product Demo Manager
 
 Each product can have its own demo, configured from Settings > Premium > (product) > Demo (`plugins/settings_demo.py`, data in `database/catalog.py`). Demos are stored as a sub-document on the product itself, so every product's demo is completely independent -- there is no shared or global demo registry, and a demo can never appear under a product other than the one it was configured for.
@@ -235,7 +246,7 @@ This is a private GitHub repository. When cloning or pushing from a Replit agent
 - Authenticate using only a `GITHUB_TOKEN` stored in Replit Secrets -- never the Replit GitHub integration/Connect, and never a token typed directly into chat or committed to a file.
 - Never print, log, or write the token to disk. A one-shot `GIT_ASKPASS` helper (reading the token from the environment at call time) is enough to clone/pull/push without the token ever touching the URL, git config, or a file.
 - After cloning, `origin` must remain the plain, token-free URL:
-  `https://github.com/MikoxYae/President.git`
+  `https://github.com/MikoxYae/Satyam.git`
 - If a token is ever pasted in plain text (e.g. into a chat message) instead of a secret store, treat it as compromised and revoke/rotate it, even if it is also stored correctly elsewhere.
 
 ## Adding new plugins

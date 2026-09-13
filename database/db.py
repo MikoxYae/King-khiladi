@@ -124,6 +124,9 @@ class Database:
             [("user_id", ASCENDING), ("product_id", ASCENDING)], unique=True
         )
         await database["memberships"].create_index([("status", ASCENDING), ("expires_at", ASCENDING)])
+        await database["memberships"].create_index(
+            [("product_id", ASCENDING), ("status", ASCENDING), ("expires_at", ASCENDING)]
+        )
 
         await database["admin_sessions"].create_index("user_id", unique=True)
         await database["admin_sessions"].create_index("expires_at", expireAfterSeconds=0)

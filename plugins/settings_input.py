@@ -48,6 +48,7 @@ from plugins import (
     settings_demo,
     settings_payment,
     settings_premium,
+    settings_product_content,
     settings_support,
 )
 from plugins._menu import (
@@ -100,6 +101,7 @@ _FLOW_HANDLERS = {
     "set_api_key": settings_payment.handle_set_api_key_input,
     "add_product_name": settings_premium.handle_add_product_name_input,
     "rename_product": settings_premium.handle_rename_product_input,
+    "set_product_details": settings_product_content.handle_set_product_details_input,
     "add_plan_name": settings_premium.handle_add_plan_name_input,
     "add_plan_duration": settings_premium.handle_add_plan_duration_input,
     "add_plan_rate": settings_premium.handle_add_plan_price_input,
@@ -233,12 +235,12 @@ async def _render_return_view(
                 text, keyboard = await settings_premium.build_products_list()
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
             else:
-                from utils import safe_text
-                status = "ᴇɴᴀʙʟᴇᴅ" if product["enabled"] else "ᴅɪsᴀʙʟᴇᴅ"
                 await edit_menu_message(
                     message_to_edit,
-                    caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>sᴛᴀᴛᴜs: {status}</b>",
+                    caption_or_text=settings_premium.build_product_detail_text(product),
                     keyboard=settings_premium.build_product_detail_keyboard(product),
+                    photo=config.SETTINGS_PIC,
+                    fallback_photo=config.START_PIC,
                 )
 
         elif return_view.startswith("plans:"):
@@ -353,10 +355,10 @@ async def settings_input_router(client: Client, message: Message) -> None:
 
 @Client.on_message(filters.private & filters.photo, group=1)
 async def settings_photo_router(client: Client, message: Message) -> None:
-    """Route photo messages to active Start Manager photo-input flows.
+    """Route photo uploads for Settings flows that explicitly expect a photo.
 
-    Only intercepts when the user has an active ``set_start_photo`` session.
-    All other photo messages pass through unaffected.
+    Handles Start Manager, per-product Premium posters, and the global
+    Select-a-Channel poster. All unrelated photo messages pass through.
     """
     user_id = message.from_user.id
 
@@ -364,11 +366,22 @@ async def settings_photo_router(client: Client, message: Message) -> None:
     if session is None:
         return
 
-    if session.get("flow") != "set_start_photo":
+    flow = session.get("flow")
+    if flow not in {"set_start_photo", "set_product_poster", "set_buy_poster"}:
         return
 
     if not await is_staff(user_id):
         await clear_session(user_id)
+        return
+
+    if flow == "set_product_poster":
+        from plugins.settings_product_content import handle_set_product_poster_upload
+        await handle_set_product_poster_upload(client, message, session)
+        return
+
+    if flow == "set_buy_poster":
+        from plugins.settings_product_content import handle_set_buy_poster_upload
+        await handle_set_buy_poster_upload(client, message, session)
         return
 
     from plugins.settings_start_manager import handle_set_start_photo_upload

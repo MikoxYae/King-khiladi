@@ -15,6 +15,7 @@ from plugins._menu import (
     safe_answer_callback,
     send_menu_photo,
 )
+from services.rich_text import rich_text_help_html
 
 log = logging.getLogger("miko")
 
@@ -37,6 +38,7 @@ def get_settings_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", callback_data="settings:support"),
                 InlineKeyboardButton("ᴘᴀʏᴍᴇɴᴛ", callback_data="settings:payment"),
             ],
+            [InlineKeyboardButton("ʙᴏʟᴅ / ʙʟᴏᴄᴋǫᴜᴏᴛᴇ", callback_data="settings:text_format_help")],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="back_start")],
         ]
     )
@@ -76,3 +78,19 @@ async def settings_home_callback(client: Client, callback_query: CallbackQuery) 
     await clear_session(callback_query.from_user.id)
     await safe_answer_callback(callback_query)
     await edit_menu_message(message, caption_or_text=SETTINGS_CAPTION, keyboard=get_settings_keyboard())
+
+
+@Client.on_callback_query(filters.regex("^settings:text_format_help$"))
+async def settings_text_format_help_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text=rich_text_help_html(title="ʙᴏʟᴅ / ʙʟᴏᴄᴋǫᴜᴏᴛᴇ"),
+        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:home")]]),
+    )

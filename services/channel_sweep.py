@@ -54,6 +54,10 @@ class ChannelAccessSweep:
         self._client = client
         self._task: Optional[asyncio.Task] = None
         self._stopping = asyncio.Event()
+        # Reconcile current product channels at startup and then every 5 min.
+        # This makes channel replacement/backup propagation crash-safe without
+        # hammering MongoDB/Telegram every normal 30s sweep tick.
+        self._last_channel_reconcile_at: float = 0.0
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -97,6 +101,29 @@ class ChannelAccessSweep:
     async def _run_once(self) -> None:
         await self._sweep_expired_memberships()
         await self._retry_pending_deliveries()
+
+        now_mono = asyncio.get_running_loop().time()
+        if self._last_channel_reconcile_at == 0.0 or now_mono - self._last_channel_reconcile_at >= 300:
+            self._last_channel_reconcile_at = now_mono
+            await self._reconcile_current_product_channels()
+
+    async def _reconcile_current_product_channels(self) -> None:
+        """Crash-safe backup-channel propagation for active premium users."""
+        try:
+            from services.channel_migration import sync_all_current_product_channels
+            stats = await sync_all_current_product_channels(self._client)
+            if stats.get("missing") or stats.get("failed"):
+                log.info(
+                    "channel_sweep: current-channel reconciliation products=%s missing=%s delivered=%s failed=%s",
+                    stats.get("products", 0),
+                    stats.get("missing", 0),
+                    stats.get("delivered", 0),
+                    stats.get("failed", 0),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("channel_sweep: current-channel reconciliation failed; will retry later.")
 
     # ------------------------------------------------------------------
     # Expiry sweep

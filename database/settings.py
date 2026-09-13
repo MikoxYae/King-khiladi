@@ -23,6 +23,8 @@ _DEFAULTS: dict[str, Any] = {
     "payee_name": "Payee",
     "payment_api_key": None,
     "payments_enabled": False,
+    "buy_poster_file_id": None,
+    "buy_poster_file_unique_id": None,
     "updated_by": None,
     "updated_at": None,
 }

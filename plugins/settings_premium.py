@@ -6,6 +6,7 @@ from bson import ObjectId
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import config
 from database import catalog
 from database.sessions import clear_session, start_session, update_session
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, require_staff_callback, safe_answer_callback
@@ -22,6 +23,10 @@ def get_premium_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [InlineKeyboardButton("ᴀᴅᴅ ᴘʀᴏᴅᴜᴄᴛ", callback_data="settings:premium:add_product")],
             [InlineKeyboardButton("ᴍᴀɴᴀɢᴇ ᴘʀᴏᴅᴜᴄᴛs", callback_data="settings:premium:products")],
+            [
+                InlineKeyboardButton("sᴇʟᴇᴄᴛ ᴘᴀɢᴇ ᴘᴏsᴛᴇʀ", callback_data="settings:content:buy_poster"),
+                InlineKeyboardButton("ʀᴇsᴇᴛ ᴘᴏsᴛᴇʀ", callback_data="settings:content:buy_poster_reset"),
+            ],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:home")],
         ]
     )
@@ -151,23 +156,52 @@ async def settings_premium_products_callback(client: Client, callback_query: Cal
 def build_product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
     toggle_label = "ᴅɪsᴀʙʟᴇ" if product["enabled"] else "ᴇɴᴀʙʟᴇ"
     code = product["code"]
-    return InlineKeyboardMarkup(
+    rows = [
         [
-            [
-                InlineKeyboardButton("ʀᴇɴᴀᴍᴇ", callback_data=f"settings:premium:rename:{code}"),
-                InlineKeyboardButton(toggle_label, callback_data=f"settings:premium:toggle:{code}"),
-            ],
-            [
-                InlineKeyboardButton("ᴠɪᴇᴡ ᴘʟᴀɴs", callback_data=f"settings:premium:plans:{code}"),
-                InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{code}"),
-            ],
-            [
-                InlineKeyboardButton("ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:{code}"),
-                InlineKeyboardButton("ᴅᴇᴍᴏ", callback_data=f"settings:demo:{code}"),
-            ],
-            [InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴘʀᴏᴅᴜᴄᴛ", callback_data=f"settings:premium:remove:{code}")],
-            [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")],
-        ]
+            InlineKeyboardButton("ʀᴇɴᴀᴍᴇ", callback_data=f"settings:premium:rename:{code}"),
+            InlineKeyboardButton(toggle_label, callback_data=f"settings:premium:toggle:{code}"),
+        ],
+        [
+            InlineKeyboardButton("ᴇᴅɪᴛ ᴅᴇᴛᴀɪʟs", callback_data=f"settings:content:details:{code}"),
+            InlineKeyboardButton("sᴇᴛ ᴘᴏsᴛᴇʀ", callback_data=f"settings:content:poster:{code}"),
+        ],
+        [
+            InlineKeyboardButton("ᴘʀᴇᴠɪᴇᴡ", callback_data=f"settings:content:preview:{code}"),
+            InlineKeyboardButton("ᴄʟᴇᴀʀ ᴅᴇᴛᴀɪʟs", callback_data=f"settings:content:clear_details:{code}"),
+        ],
+        [
+            InlineKeyboardButton("ʙᴏʟᴅ / ʙʟᴏᴄᴋǫᴜᴏᴛᴇ ʜᴇʟᴘ", callback_data=f"settings:content:format_help:{code}"),
+        ],
+        [
+            InlineKeyboardButton("ᴠɪᴇᴡ ᴘʟᴀɴs", callback_data=f"settings:premium:plans:{code}"),
+            InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{code}"),
+        ],
+        [
+            InlineKeyboardButton("ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:{code}"),
+            InlineKeyboardButton("ᴅᴇᴍᴏ", callback_data=f"settings:demo:{code}"),
+        ],
+    ]
+    if product.get("poster_file_id"):
+        rows.append([InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴘᴏsᴛᴇʀ", callback_data=f"settings:content:remove_poster:{code}")])
+    rows.extend([
+        [InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴘʀᴏᴅᴜᴄᴛ", callback_data=f"settings:premium:remove:{code}")],
+        [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:premium:products")],
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_product_detail_text(product: dict) -> str:
+    status = "ᴇɴᴀʙʟᴇᴅ" if product.get("enabled") else "ᴅɪsᴀʙʟᴇᴅ"
+    poster = "sᴇᴛ" if product.get("poster_file_id") else "ɴᴏᴛ sᴇᴛ"
+    details = "sᴇᴛ (ʀɪᴄʜ ᴛᴇxᴛ)" if (product.get("details_html") or "").strip() else ("sᴇᴛ" if (product.get("details_text") or "").strip() else "ɴᴏᴛ sᴇᴛ")
+    channel = product.get("access_channel") or {}
+    channel_text = safe_text(channel.get("channel_title") or "ɴᴏᴛ sᴇᴛ")
+    return (
+        f"<b>{safe_text(product.get('name') or '')}</b>\n\n"
+        f"<b>sᴛᴀᴛᴜs:</b> {status}\n"
+        f"<b>ᴘᴏsᴛᴇʀ:</b> {poster}\n"
+        f"<b>ᴅᴇᴛᴀɪʟs:</b> {details}\n"
+        f"<b>ᴄʜᴀɴɴᴇʟ:</b> {channel_text}"
     )
 
 
@@ -193,11 +227,12 @@ async def settings_premium_product_detail_callback(client: Client, callback_quer
         return
 
     await safe_answer_callback(callback_query)
-    status = "ᴇɴᴀʙʟᴇᴅ" if product["enabled"] else "ᴅɪsᴀʙʟᴇᴅ"
     await edit_menu_message(
         message,
-        caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>sᴛᴀᴛᴜs: {status}</b>",
+        caption_or_text=build_product_detail_text(product),
         keyboard=build_product_detail_keyboard(product),
+        photo=config.SETTINGS_PIC,
+        fallback_photo=config.START_PIC,
     )
 
 
@@ -217,11 +252,12 @@ async def settings_premium_toggle_product_callback(client: Client, callback_quer
     await catalog.update_product(product["_id"], {"enabled": not product["enabled"]}, updated_by=callback_query.from_user.id)
     product = await catalog.get_product_by_id(product["_id"])
     await safe_answer_callback(callback_query)
-    status = "ᴇɴᴀʙʟᴇᴅ" if product["enabled"] else "ᴅɪsᴀʙʟᴇᴅ"
     await edit_menu_message(
         message,
-        caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>sᴛᴀᴛᴜs: {status}</b>",
+        caption_or_text=build_product_detail_text(product),
         keyboard=build_product_detail_keyboard(product),
+        photo=config.SETTINGS_PIC,
+        fallback_photo=config.START_PIC,
     )
 
 

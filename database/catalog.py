@@ -32,6 +32,10 @@ DEMO_MAX_TEXT_LENGTH = 1024
 DEMO_MAX_LABEL_LENGTH = 64
 DEMO_DEFAULT_BUTTON_TEXT = "ᴅᴇᴍᴏ"
 
+# Buyer-facing product description shown below the product poster. It is
+# stored as plain text and rendered through HTML-escaped blockquotes.
+PRODUCT_DETAILS_MAX_LENGTH = 550
+
 # http/https cover normal links; tg:// covers Telegram deep links (e.g. a
 # t.me-style resolve link opened natively inside the client), matching the
 # reference behaviour of a Demo button that opens a Telegram deep link.
@@ -135,6 +139,11 @@ async def create_product(name: str, button_text: str, created_by: int) -> dict[s
         "code": code,
         "name": name,
         "button_text": button_text,
+        "details_text": "",
+        "details_html": "",
+        "details_format": "plain",
+        "poster_file_id": None,
+        "poster_file_unique_id": None,
         "enabled": True,
         "deleted": False,
         "sort_order": sort_order,

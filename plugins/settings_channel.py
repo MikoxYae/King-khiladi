@@ -18,6 +18,7 @@ Admin input messages are deleted best-effort.
 Cancel returns to the product channel screen.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -37,9 +38,33 @@ from plugins._menu import (
 )
 from plugins._settings_flow import delete_user_input, edit_session_menu
 from services.channel_service import ChannelValidationError, validate_channel
+from services.channel_migration import sync_product_channel_access
 from utils import safe_text
 
 log = logging.getLogger("miko")
+
+
+async def _sync_existing_buyers_after_channel_change(client: Client, product_code: str) -> None:
+    """Best-effort immediate propagation after a channel is added/replaced.
+
+    The periodic channel sweep runs the same reconciliation as crash recovery,
+    so a restart during this task cannot permanently miss any active buyer.
+    """
+    try:
+        product = await catalog.get_product_by_code(product_code)
+        if product is None or product.get("deleted") or not product.get("access_channel"):
+            return
+        stats = await sync_product_channel_access(client, product=product)
+        log.info(
+            "Premium channel sync completed for product %s: eligible=%s missing=%s delivered=%s failed=%s",
+            product_code,
+            stats["eligible"],
+            stats["missing"],
+            stats["delivered"],
+            stats["failed"],
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("Premium channel sync failed for product %s; periodic recovery will retry.", product_code)
 
 
 # ---------------------------------------------------------------------------
@@ -62,13 +87,14 @@ def _channel_status_text(product: dict, channel: Optional[dict]) -> str:
         f"<b>Channel Title:</b> {safe_text(channel.get('channel_title', 'Unknown'))}\n"
         f"<b>Channel ID:</b> {channel.get('channel_id', 'Unknown')}\n"
         f"<b>Invite Permission:</b> {can_invite}\n"
-        f"<b>Remove Permission:</b> {can_restrict}"
+        f"<b>Remove Permission:</b> {can_restrict}\n\n"
+        "<b>ʙᴀᴄᴋᴜᴘ/ʀᴇᴘʟᴀᴄᴇᴍᴇɴᴛ:</b> ɪғ ʏᴏᴜ sᴇᴛ ᴀ ᴅɪғғᴇʀᴇɴᴛ ᴄʜᴀɴɴᴇʟ ʟᴀᴛᴇʀ, ᴀʟʟ ᴄᴜʀʀᴇɴᴛʟʏ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs ᴡɪʟʟ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ ʀᴇᴄᴇɪᴠᴇ ᴀᴄᴄᴇss ᴛᴏ ᴛʜᴇ ɴᴇᴡ ᴄʜᴀɴɴᴇʟ."
     )
 
 
 def _channel_keyboard(product_code: str, has_channel: bool) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("sᴇᴛ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:set:{product_code}")],
+        [InlineKeyboardButton("sᴇᴛ / ʀᴇᴘʟᴀᴄᴇ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:set:{product_code}")],
     ]
     if has_channel:
         rows.append([InlineKeyboardButton("ᴛᴇsᴛ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:test:{product_code}")])
@@ -289,6 +315,8 @@ async def handle_set_channel_id_input(
         return
 
     # Build and save channel data.
+    previous_channel = product.get("access_channel") or {}
+    previous_channel_id = previous_channel.get("channel_id")
     channel_data: dict[str, Any] = {
         "channel_id": result["channel_id"],
         "channel_title": result["channel_title"],
@@ -303,15 +331,31 @@ async def handle_set_channel_id_input(
 
     await clear_session(message.from_user.id)
 
+    # Adding a channel later, or replacing a banned channel, must not force
+    # existing paid users to purchase again. Start an immediate sync now;
+    # the periodic recovery sweep also reconciles this after restarts.
+    channel_changed = previous_channel_id != channel_data["channel_id"]
+    if channel_changed:
+        asyncio.create_task(
+            _sync_existing_buyers_after_channel_change(client, product_code),
+            name=f"premium-channel-sync-{product_code}",
+        )
+
     # Reload and show updated channel screen.
     product = await catalog.get_product_by_code(product_code)
     if product is None:
         return
     text, keyboard = await build_channel_screen(product)
+    sync_note = (
+        "\n\n<b>ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>\n"
+        "<b>ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs ᴀʀᴇ ʙᴇɪɴɢ sʏɴᴄᴇᴅ ᴛᴏ ᴛʜɪs ᴄʜᴀɴɴᴇʟ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ.</b>"
+        if channel_changed
+        else "\n\n<b>ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>"
+    )
     await edit_session_menu(
         client,
         session,
-        caption_or_text=text + "\n\n<b>ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>",
+        caption_or_text=text + sync_note,
         keyboard=keyboard,
         fallback_user_id=message.from_user.id,
     )

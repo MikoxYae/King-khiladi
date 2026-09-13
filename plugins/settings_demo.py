@@ -44,6 +44,7 @@ from plugins._menu import (
 )
 from plugins._settings_flow import delete_user_input, edit_session_menu
 from utils import safe_text
+from services.rich_text import message_to_safe_html, rich_text_help_html, sanitize_telegram_html
 
 log = logging.getLogger("miko")
 
@@ -58,6 +59,8 @@ def render_demo_content(demo: dict[str, Any]) -> str:
     Shared by the buyer flow (``buy:demo:<code>``) and the admin Check Demo
     action so both paths always show identical content.
     """
+    if demo.get("content_format") == "html" and demo.get("content_html"):
+        return sanitize_telegram_html(str(demo.get("content_html") or ""))
     return safe_text(demo.get("content", ""))
 
 
@@ -101,6 +104,7 @@ def _demo_keyboard(product_code: str, demo: Optional[dict]) -> InlineKeyboardMar
                 InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴅᴇᴍᴏ", callback_data=f"settings:demo:remove:{product_code}"),
             ]
         )
+    rows.append([InlineKeyboardButton("ʙᴏʟᴅ / ʙʟᴏᴄᴋǫᴜᴏᴛᴇ ʜᴇʟᴘ", callback_data=f"settings:demo:format_help:{product_code}")])
     rows.append([InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:product:{product_code}")])
     return InlineKeyboardMarkup(rows)
 
@@ -149,6 +153,26 @@ def _cancel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]])
 
 
+@Client.on_callback_query(filters.regex(r"^settings:demo:format_help:([0-9a-f]{6})$"))
+async def settings_demo_format_help_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+    code = callback_query.matches[0].group(1)
+    product = await _load_product_or_alert(callback_query, code)
+    if product is None:
+        return
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text=rich_text_help_html(title="ᴅᴇᴍᴏ ᴛᴇxᴛ ғᴏʀᴍᴀᴛ"),
+        keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:demo:{code}")]]),
+    )
+
+
 @Client.on_callback_query(filters.regex(r"^settings:demo:set_text:([0-9a-f]{6})$"))
 async def settings_demo_set_text_callback(client: Client, callback_query: CallbackQuery) -> None:
     if not await require_staff_callback(callback_query):
@@ -178,7 +202,8 @@ async def settings_demo_set_text_callback(client: Client, callback_query: Callba
         caption_or_text=(
             f"<b>{safe_text(product['name'])}</b>\n\n"
             "<b>sᴇᴛ ᴅᴇᴍᴏ ᴛᴇxᴛ / ɪɴsᴛʀᴜᴄᴛɪᴏɴs</b>\n\n"
-            f"<b>sᴇɴᴅ ᴛʜᴇ ᴅᴇᴍᴏ ᴛᴇxᴛ</b> (ᴜᴘ ᴛᴏ {catalog.DEMO_MAX_TEXT_LENGTH} ᴄʜᴀʀᴀᴄᴛᴇʀs), ᴏʀ /cancel."
+            f"<b>sᴇɴᴅ ᴛʜᴇ ᴅᴇᴍᴏ ᴛᴇxᴛ</b> (ᴜᴘ ᴛᴏ {catalog.DEMO_MAX_TEXT_LENGTH} ᴠɪsɪʙʟᴇ ᴄʜᴀʀᴀᴄᴛᴇʀs).\n\n"
+            "<b>ʙᴏʟᴅ</b> ᴀɴᴅ <blockquote>ǫᴜᴏᴛᴇ/ʙʟᴏᴄᴋǫᴜᴏᴛᴇ</blockquote> ғᴏʀᴍᴀᴛᴛɪɴɢ ᴡɪʟʟ ʙᴇ ᴘʀᴇsᴇʀᴠᴇᴅ. ᴏʀ /cancel."
         ),
         keyboard=_cancel_keyboard(),
     )
@@ -406,7 +431,7 @@ async def _reject_missing_product(client: Client, message: Message, session: dic
 
 
 async def handle_set_demo_text_input(client: Client, message: Message, session: dict) -> None:
-    raw = message.text or ""
+    rich_html, raw, _has_formatting = message_to_safe_html(message)
     await delete_user_input(message)
 
     product = await _reject_missing_product(client, message, session)
@@ -437,6 +462,8 @@ async def handle_set_demo_text_input(client: Client, message: Message, session: 
     demo.update({
         "type": catalog.DEMO_TYPE_TEXT,
         "content": raw.strip(),
+        "content_html": rich_html.strip(),
+        "content_format": "html",
         "updated_by": message.from_user.id,
         "updated_at": datetime.now(timezone.utc),
     })

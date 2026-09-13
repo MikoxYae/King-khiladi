@@ -33,6 +33,7 @@ from plugins._menu import (
     safe_answer_callback,
 )
 from plugins._settings_flow import delete_user_input, edit_session_menu
+from services.rich_text import message_to_safe_html, rich_text_help_html
 
 log = logging.getLogger("miko")
 
@@ -75,6 +76,7 @@ def get_home_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("ᴍᴀɴᴀɢᴇ ʙᴜᴛᴛᴏɴs", callback_data="settings:stmgr:manage_btns"),
             ],
             [InlineKeyboardButton("ᴄʜᴇᴄᴋ sᴛᴀʀᴛ", callback_data="settings:stmgr:check_start")],
+            [InlineKeyboardButton("ʙᴏʟᴅ / ʙʟᴏᴄᴋǫᴜᴏᴛᴇ ʜᴇʟᴘ", callback_data="settings:stmgr:format_help")],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:home")],
         ]
     )
@@ -98,6 +100,22 @@ async def stmgr_home_callback(client: Client, callback_query: CallbackQuery) -> 
     await clear_session(callback_query.from_user.id)
     await safe_answer_callback(callback_query)
     await render_home(message)
+
+
+@Client.on_callback_query(filters.regex("^settings:stmgr:format_help$"))
+async def stmgr_format_help_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(
+        message,
+        caption_or_text=rich_text_help_html(title="sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ ғᴏʀᴍᴀᴛ"),
+        keyboard=InlineKeyboardMarkup([[_BACK_HOME_BTN]]),
+    )
 
 
 # ------------------------------------------------------------------ photo --
@@ -230,7 +248,10 @@ async def stmgr_edit_msg_callback(client: Client, callback_query: CallbackQuery)
         "<code>{mention}</code> — ᴜsᴇʀ ᴍᴇɴᴛɪᴏɴ\n"
         "<code>{first_name}</code> — ᴜsᴇʀ's ꜰɪʀsᴛ ɴᴀᴍᴇ\n"
         "<code>{bot_name}</code> — ʙᴏᴛ ɴᴀᴍᴇ\n\n"
-        "<b>sᴇɴᴅ ʏᴏᴜʀ ɴᴇᴡ ᴍᴇssᴀɢᴇ ᴛᴇxᴛ. ᴛʏᴘᴇ /cancel ᴛᴏ ᴀʙᴏʀᴛ.</b>"
+        "<b>sᴇɴᴅ ʏᴏᴜʀ ɴᴇᴡ ᴍᴇssᴀɢᴇ ᴛᴇxᴛ.</b>\n"
+        "ʙᴏʟᴅ ᴀɴᴅ ǫᴜᴏᴛᴇ/ʙʟᴏᴄᴋǫᴜᴏᴛᴇ ғᴏʀᴍᴀᴛᴛɪɴɢ ғʀᴏᴍ ᴛᴇʟᴇɢʀᴀᴍ ᴡɪʟʟ ʙᴇ ᴘʀᴇsᴇʀᴠᴇᴅ.\n"
+        "ʏᴏᴜ ᴄᴀɴ ᴀʟsᴏ ᴛʏᴘᴇ &lt;b&gt;...&lt;/b&gt; ᴀɴᴅ &lt;blockquote&gt;...&lt;/blockquote&gt;.\n\n"
+        "<b>ᴛʏᴘᴇ /cancel ᴛᴏ ᴀʙᴏʀᴛ.</b>"
     )
     await safe_answer_callback(callback_query)
     await edit_menu_message(
@@ -256,7 +277,8 @@ async def stmgr_reset_msg_callback(client: Client, callback_query: CallbackQuery
 async def handle_set_start_message_input(
     client: Client, message: Message, session: dict
 ) -> None:
-    template = message.text or ""
+    formatted_template, plain_template, _has_formatting = message_to_safe_html(message)
+    template = plain_template
     await delete_user_input(message)
 
     ok, err = sm.validate_message_template(template)
@@ -274,7 +296,7 @@ async def handle_set_start_message_input(
         )
         return
 
-    await sm.set_message(template)
+    await sm.set_message(formatted_template)
     await clear_session(message.from_user.id)
     await edit_session_menu(
         client,

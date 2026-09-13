@@ -65,6 +65,7 @@ from plugins._menu import (
     send_menu_photo,
 )
 from services.payment_verification import evaluate_payment_evidence
+from services.product_view import build_product_caption, plan_button_label, product_poster
 from services.premium_service import FulfillmentResult, fulfill_paid_order
 from services.qr_service import make_qr
 from utils import format_ist, html_to_plain_text, is_maintenance_blocked, mask_order_id, safe_text
@@ -179,11 +180,7 @@ def _is_recheck_order_age_within_limit(created_at: object) -> bool:
 
 
 def _plan_label(plan: dict) -> str:
-    if plan["is_lifetime"]:
-        duration = "ʟɪғᴇᴛɪᴍᴇ"
-    else:
-        duration = f"{plan['duration_days']}ᴅ"
-    return f"{plan['name']} · {duration} · ₹{plan['price']}"
+    return plan_button_label(plan)
 
 
 async def _guarded(callback_query: CallbackQuery) -> bool:
@@ -216,11 +213,16 @@ async def buy_home_callback(client: Client, callback_query: CallbackQuery) -> No
         await safe_answer_callback(callback_query, NO_PRODUCTS_ALERT_TEXT, show_alert=True)
         return
 
+    current_settings = await settings.get_settings()
+    buy_poster = current_settings.get("buy_poster_file_id") or config.BUY_PIC
+
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         callback_query.message,
-        caption_or_text="<b>ᴄʜᴏᴏsᴇ ᴀ ᴘʀᴏᴅᴜᴄᴛ</b>",
+        caption_or_text="<b>sᴇʟᴇᴄᴛ ᴀ ᴄʜᴀɴɴᴇʟ</b>\n\n<blockquote>ᴄʜᴏᴏsᴇ ᴏɴᴇ ᴘʀᴇᴍɪᴜᴍ ᴄʜᴀɴɴᴇʟ ʙᴇʟᴏᴡ ᴛᴏ ᴠɪᴇᴡ ɪᴛs ᴅᴇᴛᴀɪʟs ᴀɴᴅ ᴘʟᴀɴs.</blockquote>",
         keyboard=await _build_buy_home_keyboard(products),
+        photo=buy_poster,
+        fallback_photo=config.BUY_PIC,
     )
 
 
@@ -243,10 +245,12 @@ async def buy_command(client: Client, message: Message) -> None:
         await message.reply_text(NO_PRODUCTS_ALERT_TEXT)
         return
 
+    current_settings = await settings.get_settings()
+    buy_poster = current_settings.get("buy_poster_file_id") or config.BUY_PIC
     await send_menu_photo(
         message,
-        photo=config.BUY_PIC,
-        caption="<b>ᴄʜᴏᴏsᴇ ᴀ ᴘʀᴏᴅᴜᴄᴛ</b>",
+        photo=buy_poster,
+        caption="<b>sᴇʟᴇᴄᴛ ᴀ ᴄʜᴀɴɴᴇʟ</b>\n\n<blockquote>ᴄʜᴏᴏsᴇ ᴏɴᴇ ᴘʀᴇᴍɪᴜᴍ ᴄʜᴀɴɴᴇʟ ʙᴇʟᴏᴡ ᴛᴏ ᴠɪᴇᴡ ɪᴛs ᴅᴇᴛᴀɪʟs ᴀɴᴅ ᴘʟᴀɴs.</blockquote>",
         keyboard=await _build_buy_home_keyboard(products),
     )
 
@@ -292,11 +296,15 @@ async def buy_product_callback(client: Client, callback_query: CallbackQuery) ->
         rows.append(demo_row)
     rows.append([InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="buy:home")])
 
+    current_settings = await settings.get_settings()
+    buy_poster = current_settings.get("buy_poster_file_id") or config.BUY_PIC
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         callback_query.message,
-        caption_or_text=f"<b>{safe_text(product['name'])}</b>\n\n<b>ᴄʜᴏᴏsᴇ ᴀ ᴘʟᴀɴ</b>",
+        caption_or_text=build_product_caption(product),
         keyboard=InlineKeyboardMarkup(rows),
+        photo=product_poster(product, buy_poster),
+        fallback_photo=buy_poster,
     )
 
 
@@ -324,6 +332,8 @@ async def buy_demo_callback(client: Client, callback_query: CallbackQuery) -> No
 
     from plugins.settings_demo import render_demo_content
 
+    current_settings = await settings.get_settings()
+    buy_poster = current_settings.get("buy_poster_file_id") or config.BUY_PIC
     await safe_answer_callback(callback_query)
     await edit_menu_message(
         callback_query.message,
@@ -334,6 +344,8 @@ async def buy_demo_callback(client: Client, callback_query: CallbackQuery) -> No
         keyboard=InlineKeyboardMarkup(
             [[InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"buy:product:{code}")]]
         ),
+        photo=product_poster(product, buy_poster),
+        fallback_photo=buy_poster,
     )
 
 
