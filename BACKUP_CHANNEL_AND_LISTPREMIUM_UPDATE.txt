@@ -1,0 +1,9 @@
+BACKUP CHANNEL + LISTPREMIUM UPDATE
+
+1. Every premium product has an explicit ACCESS CHANNEL and BACKUP CHANNEL button.
+2. Backup channel accepts a numeric Telegram channel ID and is stored per product.
+3. New paid/manual premium users receive main + backup channel access when configured.
+4. Existing active premium users are synchronized when a backup channel is added/replaced.
+5. /listpremium and /premiumlist show detailed active premium membership information:
+   name, username, user id, product, plan, type, start, expiry, source and last update.
+6. Report is staff-only and paginated.

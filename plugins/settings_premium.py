@@ -177,8 +177,14 @@ def build_product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{code}"),
         ],
         [
-            InlineKeyboardButton("ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:{code}"),
-            InlineKeyboardButton("ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:backup_channel:{code}"),
+            InlineKeyboardButton(
+                "ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ · sᴇᴛ" if (product.get("access_channel") or {}).get("channel_id") else "ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ · ᴀᴅᴅ",
+                callback_data=f"settings:channel:{code}",
+            ),
+            InlineKeyboardButton(
+                "ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ · sᴇᴛ" if (product.get("backup_channel") or {}).get("channel_id") else "ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ · ᴀᴅᴅ",
+                callback_data=f"settings:backup_channel:{code}",
+            ),
         ],
         [
             InlineKeyboardButton("ᴅᴇᴍᴏ", callback_data=f"settings:demo:{code}"),
@@ -207,7 +213,8 @@ def build_product_detail_text(product: dict) -> str:
         f"<b>ᴘᴏsᴛᴇʀ:</b> {poster}\n"
         f"<b>ᴅᴇᴛᴀɪʟs:</b> {details}\n"
         f"<b>ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ:</b> {channel_text}\n"
-        f"<b>ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ:</b> {backup_text}"
+        f"<b>ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ:</b> {backup_text}\n"
+        f"<b>ʙᴀᴄᴋᴜᴘ ᴘʀᴏᴛᴇᴄᴛɪᴏɴ:</b> {'ᴏɴ' if backup_channel.get('channel_id') else 'ᴏғғ'}"
     )
 
 

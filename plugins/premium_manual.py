@@ -59,6 +59,7 @@ from database import catalog as _catalog
 from database import channel_access as _ca
 from database import memberships as _memberships
 from database import settings as _settings_db
+from database import users as _users
 from database.admins import is_owner, is_staff
 from database.sessions import clear_session, get_session, start_session, update_session
 from plugins._menu import safe_answer_callback
@@ -77,7 +78,7 @@ log = logging.getLogger("miko")
 
 _STAFF_ONLY_ALERT = "ᴛʜɪs ᴄᴏᴍᴍᴀɴᴅ ɪs ғᴏʀ sᴛᴀғғ ᴏɴʟʏ."
 _EXPIRED_ALERT = "ᴛʜɪs ᴀᴄᴛɪᴏɴ ʜᴀs ᴇxᴘɪʀᴇᴅ ᴏʀ ᴡᴀs ᴀʟʀᴇᴀᴅʏ ᴘʀᴏᴄᴇssᴇᴅ."
-_PAGE_SIZE = 8
+_PAGE_SIZE = 4
 
 
 def _duration_label_from_input(raw: str, duration_days, is_lifetime: bool) -> str:
@@ -932,30 +933,91 @@ async def premium_flow_cancel_callback(client: Client, callback_query: CallbackQ
 
 
 # ---------------------------------------------------------------------------
-# /premiumlist (+ /listpremium alias) -- read-only, paginated
+# /premiumlist (+ /listpremium alias) -- detailed active premium report
 # ---------------------------------------------------------------------------
 
-async def _build_list_page(page: int) -> tuple[str, InlineKeyboardMarkup]:
-    total = await _memberships.count_active_memberships()
-    skip = max(page, 0) * _PAGE_SIZE
-    records = await _memberships.list_active_memberships_paginated(skip=skip, limit=_PAGE_SIZE)
+def _display_name(profile: Optional[dict[str, Any]]) -> str:
+    if not profile:
+        return "ɴᴏᴛ sᴀᴠᴇᴅ"
+    parts = [str(profile.get("first_name") or "").strip(), str(profile.get("last_name") or "").strip()]
+    name = " ".join(part for part in parts if part).strip()
+    return name or "ɴᴏᴛ sᴀᴠᴇᴅ"
 
-    if total == 0:
-        text = "<b>ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴍᴇᴍʙᴇʀsʜɪᴘs</b>\n\nɴᴏ ᴀᴄᴛɪᴠᴇ ᴍᴇᴍʙᴇʀsʜɪᴘs."
-        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("ᴄʟᴏsᴇ", callback_data="premium:list:close")]])
+
+def _display_username(profile: Optional[dict[str, Any]]) -> str:
+    username = str((profile or {}).get("username") or "").strip().lstrip("@")
+    return f"@{username}" if username else "ɴᴏᴛ sᴇᴛ"
+
+
+def _membership_source(record: dict[str, Any]) -> str:
+    last_order = str(record.get("last_order_id") or record.get("source_order_id") or "")
+    if last_order.startswith("manual:") or record.get("last_manual_added_at"):
+        return "ᴍᴀɴᴜᴀʟ ɢʀᴀɴᴛ"
+    if last_order:
+        return "ᴜᴘɪ ᴘᴀʏᴍᴇɴᴛ"
+    return "ᴜɴᴋɴᴏᴡɴ"
+
+
+async def _build_list_page(page: int) -> tuple[str, InlineKeyboardMarkup]:
+    total_memberships = await _memberships.count_active_memberships()
+    total_users = await _memberships.get_active_membership_user_count()
+
+    if total_memberships == 0:
+        text = (
+            "<b>ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs</b>\n\n"
+            "<blockquote>ɴᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴍᴇᴍʙᴇʀsʜɪᴘs.</blockquote>"
+        )
+        keyboard = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("ᴄʟᴏsᴇ", callback_data="premium:list:close")]]
+        )
         return text, keyboard
 
-    total_pages = max((total + _PAGE_SIZE - 1) // _PAGE_SIZE, 1)
+    total_pages = max((total_memberships + _PAGE_SIZE - 1) // _PAGE_SIZE, 1)
     page = min(max(page, 0), total_pages - 1)
+    skip = page * _PAGE_SIZE
+    records = await _memberships.list_active_memberships_paginated(skip=skip, limit=_PAGE_SIZE)
 
-    lines = [f"<b>ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴍᴇᴍʙᴇʀsʜɪᴘs</b> ({total})", ""]
-    for record in records:
+    lines = [
+        "<b>ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs</b>",
+        "",
+        (
+            f"<blockquote><b>ᴀᴄᴛɪᴠᴇ ᴜsᴇʀs:</b> {total_users}\n"
+            f"<b>ᴀᴄᴛɪᴠᴇ ᴍᴇᴍʙᴇʀsʜɪᴘs:</b> {total_memberships}\n"
+            f"<b>ᴘᴀɢᴇ:</b> {page + 1}/{total_pages}</blockquote>"
+        ),
+        "",
+    ]
+
+    for index, record in enumerate(records, start=skip + 1):
+        user_id = int(record.get("user_id") or 0)
+        profile = await _users.get_user(user_id) if user_id else None
         product = await _catalog.get_product_by_id(record["product_id"])
-        product_name = product["name"] if product else "?"
-        expiry_label = "Lifetime" if record.get("is_lifetime") else format_ist(record.get("expires_at"))
-        lines.append(
-            f"<code>{record['user_id']}</code> — {safe_text(product_name)} — {expiry_label}"
+
+        name = _display_name(profile)
+        username = _display_username(profile)
+        product_name = (product or {}).get("name") or record.get("product_name") or "?"
+        plan_name = record.get("plan_name") or "?"
+        membership_type = "ʟɪғᴇᴛɪᴍᴇ" if record.get("is_lifetime") else "ᴛɪᴍᴇᴅ"
+        started = format_ist(record.get("started_at") or record.get("created_at"))
+        expiry = "ʟɪғᴇᴛɪᴍᴇ" if record.get("is_lifetime") else format_ist(record.get("expires_at"))
+        source = _membership_source(record)
+        updated = format_ist(record.get("updated_at"))
+
+        details = "\n".join(
+            [
+                f"<b>ɴᴀᴍᴇ:</b> {safe_text(name)}",
+                f"<b>ᴜsᴇʀɴᴀᴍᴇ:</b> {safe_text(username)}",
+                f"<b>ᴜsᴇʀ ɪᴅ:</b> <code>{user_id}</code>",
+                f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(product_name)}",
+                f"<b>ᴘʟᴀɴ:</b> {safe_text(plan_name)}",
+                f"<b>ᴛʏᴘᴇ:</b> {membership_type}",
+                f"<b>sᴛᴀʀᴛᴇᴅ:</b> {safe_text(started)}",
+                f"<b>ᴇxᴘɪʀᴇs:</b> {safe_text(expiry)}",
+                f"<b>sᴏᴜʀᴄᴇ:</b> {source}",
+                f"<b>ʟᴀsᴛ ᴜᴘᴅᴀᴛᴇ:</b> {safe_text(updated)}",
+            ]
         )
+        lines.append(f"<b>#{index}</b>\n<blockquote>{details}</blockquote>")
 
     nav_row: list[InlineKeyboardButton] = []
     if page > 0:
@@ -1013,8 +1075,6 @@ async def premium_list_page_callback(client: Client, callback_query: CallbackQue
 
 @Client.on_callback_query(filters.regex("^premium:list:noop$"))
 async def premium_list_noop_callback(client: Client, callback_query: CallbackQuery) -> None:
-    # Every callback -- including no-op page indicators -- independently
-    # re-checks staff, matching the convention in plugins/order_reports.py.
     if not await is_staff(callback_query.from_user.id):
         await safe_answer_callback(callback_query, _STAFF_ONLY_ALERT, show_alert=True)
         return
