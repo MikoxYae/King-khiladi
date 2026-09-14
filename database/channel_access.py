@@ -102,6 +102,7 @@ async def create_access_record(
     membership_started_at: datetime,
     membership_expires_at: Optional[datetime],
     is_lifetime: bool,
+    channel_role: str = "main",
     order_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create a new channel access record.
@@ -126,6 +127,7 @@ async def create_access_record(
         "plan_name": plan_name,
         "channel_id": channel_id,
         "channel_title": channel_title,
+        "channel_role": channel_role if channel_role in {"main", "backup"} else "main",
         "membership_started_at": membership_started_at,
         "membership_expires_at": membership_expires_at,
         "is_lifetime": is_lifetime,

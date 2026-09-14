@@ -109,6 +109,7 @@ _FLOW_HANDLERS = {
     "edit_plan_duration": settings_premium.handle_edit_plan_duration_input,
     "edit_plan_rate": settings_premium.handle_edit_plan_rate_input,
     "set_channel_id": settings_channel.handle_set_channel_id_input,
+    "set_backup_channel_id": settings_channel.handle_set_backup_channel_id_input,
     "set_demo_text": settings_demo.handle_set_demo_text_input,
     "set_demo_url": settings_demo.handle_set_demo_url_input,
     "edit_demo_label": settings_demo.handle_edit_demo_label_input,
@@ -263,6 +264,17 @@ async def _render_return_view(
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
             else:
                 text, keyboard = await settings_channel.build_channel_screen(product)
+                await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
+
+        elif return_view.startswith("product_backup_channel:"):
+            code = return_view[len("product_backup_channel:"):]
+            from database import catalog as _cat_backup
+            product = await _cat_backup.get_product_by_code(code)
+            if product is None or product.get("deleted"):
+                text, keyboard = await settings_premium.build_products_list()
+                await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
+            else:
+                text, keyboard = await settings_channel.build_backup_channel_screen(product)
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
 
         elif return_view.startswith("product_demo:"):

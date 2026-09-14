@@ -316,6 +316,7 @@ async def deliver_product_channel_access(
     channel_data: dict[str, Any],
     settings_doc: dict[str, Any],
     order_id: Optional[str] = None,
+    channel_role: str = "main",
 ) -> bool:
     """Central helper for all premium channel access delivery. This is the
     only entry point payment fulfillment paths and the retry sweep should
@@ -358,6 +359,7 @@ async def deliver_product_channel_access(
     Premium membership is NEVER rolled back due to channel delivery failure.
     Callers must catch any exception from this function independently.
     """
+    channel_role = "backup" if channel_role == "backup" else "main"
     channel_id: int = channel_data["channel_id"]
     membership_id = membership["_id"]
     user_id: int = membership["user_id"]
@@ -379,6 +381,7 @@ async def deliver_product_channel_access(
                 plan_name=plan_name,
                 channel_id=channel_id,
                 channel_title=channel_data.get("channel_title", ""),
+                channel_role=channel_role,
                 membership_started_at=membership_started_at,
                 membership_expires_at=expires_at,
                 is_lifetime=is_lifetime,
@@ -396,6 +399,9 @@ async def deliver_product_channel_access(
                 return False
 
     access_id: str = record["access_id"]
+    if record.get("channel_role") != channel_role:
+        await ca._update(access_id, {"channel_role": channel_role})
+        record["channel_role"] = channel_role
     same_order = order_id is not None and record.get("cycle_order_id") == order_id
 
     if order_id is not None and not same_order:
@@ -435,6 +441,13 @@ async def deliver_product_channel_access(
         status = record.get("status", "")
         if status not in _TERMINAL_ACCESS_STATUSES:
             # Genuinely already delivered in the current cycle — true no-op.
+            # A second channel may have been delivered separately earlier;
+            # best-effort merge both buttons into one buyer access card.
+            await _maybe_merge_product_channel_messages(
+                client,
+                membership=membership,
+                settings_doc=settings_doc,
+            )
             return False
         # Terminal status on a same-order resume: the previous delivery
         # attempt ended badly (e.g. revoked by an expiry sweep race, or a
@@ -449,6 +462,7 @@ async def deliver_product_channel_access(
         )
         return False
 
+    delivered = False
     try:
         if order_id is not None and same_order:
             await ca.touch_cycle(access_id)
@@ -484,7 +498,7 @@ async def deliver_product_channel_access(
             return False
 
         # Step 4: proceed to invite-link + message delivery ----------------
-        return await _deliver_link_and_message(
+        delivered = await _deliver_link_and_message(
             client,
             record=record,
             channel_id=channel_id,
@@ -494,9 +508,18 @@ async def deliver_product_channel_access(
             settings_doc=settings_doc,
             expires_at=expires_at,
             is_lifetime=is_lifetime,
+            channel_role=channel_role,
         )
     finally:
         await ca.release_delivery_claim(access_id)
+
+    if delivered:
+        await _maybe_merge_product_channel_messages(
+            client,
+            membership=membership,
+            settings_doc=settings_doc,
+        )
+    return delivered
 
 
 async def _deliver_link_and_message(
@@ -510,6 +533,7 @@ async def _deliver_link_and_message(
     settings_doc: dict[str, Any],
     expires_at: Optional[datetime],
     is_lifetime: bool,
+    channel_role: str,
 ) -> bool:
     """Generate the invite link (if missing) and send the delivery message.
 
@@ -589,7 +613,9 @@ async def _deliver_link_and_message(
     amount_text = f"₹{amount}" if amount is not None else "-"
     activated_text = format_ist(activated_at)
 
+    role_text = "ʙᴀᴄᴋᴜᴘ" if channel_role == "backup" else "ᴍᴀɪɴ"
     details = "\n".join([
+        f"<b>ᴄʜᴀɴɴᴇʟ ᴛʏᴘᴇ:</b> {role_text}",
         f"<b>ᴄʜᴀɴɴᴇʟ:</b> {safe_text(channel_title)}",
         f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(product_name)}",
         f"<b>ᴘʟᴀɴ:</b> {safe_text(plan_name)}",
@@ -600,20 +626,24 @@ async def _deliver_link_and_message(
         f"<b>ᴏʀᴅᴇʀ ɪᴅ:</b> {safe_text(order_id_text)}",
     ])
 
+    access_line = (
+        "<b>ʏᴏᴜʀ ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ɪs ʀᴇᴀᴅʏ.</b>\n"
+        "ᴋᴇᴇᴘ ᴛʜɪs ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ ғᴏʀ sᴀғᴇᴛʏ ɪғ ᴛʜᴇ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ ɢᴏᴇs ᴅᴏᴡɴ."
+        if channel_role == "backup"
+        else (
+            "<b>ʏᴏᴜʀ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ɪs ʀᴇᴀᴅʏ.</b>\n"
+            "ᴛᴀᴘ ᴛʜᴇ ʙᴜᴛᴛᴏɴ ʙᴇʟᴏᴡ ᴛᴏ ᴏᴘᴇɴ ʏᴏᴜʀ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ."
+        )
+    )
     text = (
         "<b>ᴘʀᴇᴍɪᴜᴍ ᴀᴄᴛɪᴠᴀᴛᴇᴅ</b>\n\n"
         "<blockquote>" + details + "</blockquote>\n\n"
-        "<b>ʏᴏᴜʀ ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ɪs ʀᴇᴀᴅʏ.</b>\n"
-        "ᴛᴀᴘ ᴛʜᴇ ʙᴜᴛᴛᴏɴ ʙᴇʟᴏᴡ ᴛᴏ ᴏᴘᴇɴ ʏᴏᴜʀ ᴄʜᴀɴɴᴇʟ."
+        + access_line
     )
 
-    # New deliveries intentionally expose only the configured channel button.
-    # The join-request itself is auto-approved for the entitled user by the
-    # ChatJoinRequest handler, so the old second approval button is no longer
-    # required.  The old callback handler remains in the project for backward
-    # compatibility with already-sent messages.
+    button_label = "ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ" if channel_role == "backup" else "ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ"
     buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("ʏᴏᴜʀ ᴄʜᴀɴɴᴇʟ", url=link_url)],
+        [InlineKeyboardButton(button_label, url=link_url)],
     ]
 
     try:
@@ -649,6 +679,184 @@ async def _deliver_link_and_message(
         _mask_access_id(access_id),
     )
     return True
+
+
+async def _maybe_merge_product_channel_messages(
+    client: Client,
+    *,
+    membership: dict[str, Any],
+    settings_doc: dict[str, Any],
+) -> None:
+    """Merge main + backup access into one buyer-facing message when possible.
+
+    Main and backup remain separate access records/invite links in MongoDB, so
+    join-request approval, expiry, retry and revocation stay independent.  The
+    UI layer simply points both records at one message containing two buttons.
+
+    This is deliberately best-effort: a failure to merge never invalidates
+    either entitlement.  If one channel is delivered later by the retry sweep,
+    the helper runs again and can merge the cards at that time.
+    """
+    del settings_doc  # reserved for future card additions (e.g. support button)
+
+    try:
+        from database import catalog as _catalog
+        from database import orders as _orders_db
+
+        product = await _catalog.get_product_by_id(membership["product_id"])
+        if product is None or product.get("deleted"):
+            return
+
+        main = product.get("access_channel") or {}
+        backup = product.get("backup_channel") or {}
+        main_id = main.get("channel_id")
+        backup_id = backup.get("channel_id")
+        if not main_id or not backup_id or int(main_id) == int(backup_id):
+            return
+
+        main_record = await ca.get_access_by_membership_and_channel(
+            membership["_id"], int(main_id)
+        )
+        backup_record = await ca.get_access_by_membership_and_channel(
+            membership["_id"], int(backup_id)
+        )
+        if not main_record or not backup_record:
+            return
+
+        ready_statuses = {"waiting_join_request", "join_requested", "approved"}
+        for rec in (main_record, backup_record):
+            if (
+                not rec.get("access_message_sent")
+                or rec.get("status") not in ready_statuses
+                or not rec.get("invite_link")
+                or not rec.get("access_message_chat_id")
+                or not rec.get("access_message_id")
+            ):
+                return
+
+        # Use the main record/order as the canonical purchase snapshot. Both
+        # records belong to the same membership and normally the same order.
+        order_doc = None
+        cycle_order_id = main_record.get("cycle_order_id") or backup_record.get("cycle_order_id")
+        if cycle_order_id:
+            try:
+                order_doc = await _orders_db.get_order_by_order_id(cycle_order_id)
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "channel_service: could not load order while merging main/backup access for %s.",
+                    _mask_access_id(main_record.get("access_id", "")),
+                )
+
+        amount = order_doc.get("amount") if order_doc else None
+        duration_days = order_doc.get("duration_days") if order_doc else None
+        activated_at = (
+            (order_doc.get("paid_at") if order_doc else None)
+            or (order_doc.get("fulfilled_at") if order_doc else None)
+            or main_record.get("cycle_started_at")
+            or main_record.get("membership_started_at")
+            or datetime.now(timezone.utc)
+        )
+        order_id_text = (
+            (order_doc.get("order_id") if order_doc else None)
+            or cycle_order_id
+            or "-"
+        )
+        is_lifetime = bool(membership.get("is_lifetime"))
+        expires_at = membership.get("expires_at")
+        expiry_text = "ʟɪғᴇᴛɪᴍᴇ" if is_lifetime else format_ist(expires_at)
+        duration_text = (
+            "ʟɪғᴇᴛɪᴍᴇ"
+            if is_lifetime
+            else f"{duration_days} ᴅᴀʏs" if duration_days is not None else "-"
+        )
+        amount_text = f"₹{amount}" if amount is not None else "-"
+        activated_text = format_ist(activated_at)
+        product_name = main_record.get("product_name") or product.get("name") or "Premium"
+        plan_name = main_record.get("plan_name") or backup_record.get("plan_name") or "Premium"
+        main_title = main_record.get("channel_title") or main.get("channel_title") or str(main_id)
+        backup_title = backup_record.get("channel_title") or backup.get("channel_title") or str(backup_id)
+
+        details = "\n".join(
+            [
+                f"<b>ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ:</b> {safe_text(main_title)}",
+                f"<b>ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ:</b> {safe_text(backup_title)}",
+                f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(product_name)}",
+                f"<b>ᴘʟᴀɴ:</b> {safe_text(plan_name)}",
+                f"<b>ᴀᴍᴏᴜɴᴛ:</b> {safe_text(amount_text)}",
+                f"<b>ᴅᴜʀᴀᴛɪᴏɴ:</b> {safe_text(duration_text)}",
+                f"<b>ᴀᴄᴛɪᴠᴀᴛᴇᴅ:</b> {safe_text(activated_text)}",
+                f"<b>ᴇxᴘɪʀᴇs:</b> {safe_text(expiry_text)}",
+                f"<b>ᴏʀᴅᴇʀ ɪᴅ:</b> {safe_text(order_id_text)}",
+            ]
+        )
+        text = (
+            "<b>ᴘʀᴇᴍɪᴜᴍ ᴀᴄᴛɪᴠᴀᴛᴇᴅ</b>\n\n"
+            "<blockquote>" + details + "</blockquote>\n\n"
+            "<b>ʏᴏᴜʀ ᴍᴀɪɴ + ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ɪs ʀᴇᴀᴅʏ.</b>\n"
+            "ᴊᴏɪɴ ʙᴏᴛʜ ᴄʜᴀɴɴᴇʟs. ɪғ ᴛʜᴇ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ ɢᴏᴇs ᴅᴏᴡɴ, ʏᴏᴜʀ ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss ɪs ᴀʟʀᴇᴀᴅʏ ʀᴇᴀᴅʏ."
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url=main_record["invite_link"])],
+                [InlineKeyboardButton("ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ", url=backup_record["invite_link"])],
+            ]
+        )
+
+        # Prefer the main channel's message as the permanent combined card.
+        targets = [main_record, backup_record]
+        target = None
+        for candidate in targets:
+            try:
+                await client.edit_message_text(
+                    chat_id=candidate["access_message_chat_id"],
+                    message_id=candidate["access_message_id"],
+                    text=text,
+                    reply_markup=keyboard,
+                )
+                target = candidate
+                break
+            except (RPCError, ValueError, TypeError, OSError):
+                continue
+
+        if target is None:
+            return
+
+        target_chat_id = target["access_message_chat_id"]
+        target_message_id = target["access_message_id"]
+
+        # Remove the second temporary delivery card only after the combined
+        # card exists.  Ignore failures so access never depends on cleanup.
+        for other in targets:
+            other_chat_id = other.get("access_message_chat_id")
+            other_message_id = other.get("access_message_id")
+            if (
+                not other_chat_id
+                or not other_message_id
+                or (other_chat_id == target_chat_id and other_message_id == target_message_id)
+            ):
+                continue
+            try:
+                await client.delete_messages(other_chat_id, other_message_id)
+            except (RPCError, ValueError, TypeError, OSError):
+                pass
+
+        now = datetime.now(timezone.utc)
+        shared_message_fields = {
+            "access_message_sent": True,
+            "access_message_chat_id": target_chat_id,
+            "access_message_id": target_message_id,
+            "access_message_sent_at": target.get("access_message_sent_at") or now,
+        }
+        for rec in (main_record, backup_record):
+            await ca._update(rec["access_id"], shared_message_fields)
+
+        log.info(
+            "channel_service: merged main+backup access card for user %s.",
+            _mask_uid(membership["user_id"]),
+        )
+    except Exception:  # noqa: BLE001
+        # UI merging is never allowed to block a paid entitlement.
+        log.exception("channel_service: main/backup access-card merge failed; keeping separate cards.")
 
 
 async def _create_invite_link(

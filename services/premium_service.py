@@ -173,21 +173,13 @@ async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> FulfillmentR
 
 
 async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> tuple[bool, bool]:
-    """Fetch the product's current access_channel and deliver if configured.
+    """Deliver every currently configured premium channel for the product.
 
-    Returns ``(has_channel, channel_delivered)``:
-
-    * ``has_channel=False`` -- the product has no ``access_channel``; caller
-      should show the activation card on the QR message.
-    * ``has_channel=True, channel_delivered=True`` -- the Premium Access
-      message was just sent; caller should delete the QR message.
-    * ``has_channel=True, channel_delivered=False`` -- the product has a
-      channel but delivery was a no-op, failed, or raised; caller should show
-      the activation card on the QR message and let the channel sweep retry.
-
-    Unlike the outer ``fulfill_paid_order`` wrapper, this function catches its
-    own delivery exceptions so that ``has_channel`` can still be set correctly
-    even when delivery itself fails.
+    A product can have a main ``access_channel`` and an optional
+    ``backup_channel``.  New paid users receive both entitlements immediately.
+    The channel service merges the two final buttons into one access card once
+    both links are ready; if one delivery fails, the working channel remains
+    available and the background sweep retries the other independently.
     """
     from bson import ObjectId as _ObjectId
 
@@ -204,12 +196,24 @@ async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> tup
     if product_doc is None:
         return False, False
 
-    channel_data = product_doc.get("access_channel")
-    if not channel_data:
+    channel_specs: list[tuple[str, dict[str, Any]]] = []
+    main_channel = product_doc.get("access_channel") or {}
+    backup_channel = product_doc.get("backup_channel") or {}
+
+    if main_channel.get("channel_id"):
+        channel_specs.append(("main", main_channel))
+
+    if backup_channel.get("channel_id"):
+        # Defensive duplicate guard for old/manual DB edits. Settings prevents
+        # this at save time, but fulfillment must never send the same channel
+        # twice if Mongo was edited outside the bot.
+        main_id = main_channel.get("channel_id")
+        if not main_id or int(main_id) != int(backup_channel["channel_id"]):
+            channel_specs.append(("backup", backup_channel))
+
+    if not channel_specs:
         return False, False
 
-    # Product has an access_channel -- from this point, has_channel=True even
-    # if subsequent steps fail.
     user_id = order.get("user_id")
     if not user_id:
         return True, False
@@ -219,25 +223,29 @@ async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> tup
         return True, False
 
     settings_doc = await _settings_db.get_settings()
-
-    # product_name and plan_name come from the order's immutable snapshots.
     product_name: str = order.get("product_name") or product_doc.get("name", "")
     plan_name: str = order.get("plan_name") or ""
 
-    try:
-        delivered = await deliver_product_channel_access(
-            client,
-            membership=membership,
-            product_name=product_name,
-            plan_name=plan_name,
-            channel_data=channel_data,
-            settings_doc=settings_doc,
-            order_id=order.get("order_id"),
-        )
-        return True, bool(delivered)
-    except Exception:  # noqa: BLE001
-        log.exception(
-            "Channel access delivery raised for order %s; premium remains active.",
-            mask_order_id(order.get("order_id")),
-        )
-        return True, False
+    delivered_any = False
+    for channel_role, channel_data in channel_specs:
+        try:
+            delivered = await deliver_product_channel_access(
+                client,
+                membership=membership,
+                product_name=product_name,
+                plan_name=plan_name,
+                channel_data=channel_data,
+                settings_doc=settings_doc,
+                order_id=order.get("order_id"),
+                channel_role=channel_role,
+            )
+            delivered_any = delivered_any or bool(delivered)
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "%s channel delivery raised for order %s; premium remains active.",
+                channel_role,
+                mask_order_id(order.get("order_id")),
+            )
+
+    return True, delivered_any
+

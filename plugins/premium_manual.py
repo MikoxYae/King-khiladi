@@ -470,22 +470,37 @@ async def _execute_addpremium(client: Client, message: Message, staff_id: int, d
     expiry_label = "ʟɪғᴇᴛɪᴍᴇ" if membership.get("is_lifetime") else format_ist(membership.get("expires_at"))
 
     channel_status = "ɴᴏ ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴇᴅ ғᴏʀ ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ."
-    channel_data = await _catalog.get_product_access_channel(product_id)
-    if channel_data:
+    channel_specs = []
+    main_channel = await _catalog.get_product_access_channel(product_id)
+    backup_channel = await _catalog.get_product_backup_channel(product_id)
+    if main_channel:
+        channel_specs.append(("main", main_channel))
+    if backup_channel and (not main_channel or backup_channel.get("channel_id") != main_channel.get("channel_id")):
+        channel_specs.append(("backup", backup_channel))
+
+    if channel_specs:
         try:
             settings_doc = await _settings_db.get_settings()
-            delivered = await deliver_product_channel_access(
-                client,
-                membership=membership,
-                product_name=product["name"],
-                plan_name=f"Manual ({duration_label})",
-                channel_data=channel_data,
-                settings_doc=settings_doc,
-                order_id=f"manual:{action_id}",
-            )
+            delivered_count = 0
+            for channel_role, channel_data in channel_specs:
+                delivered = await deliver_product_channel_access(
+                    client,
+                    membership=membership,
+                    product_name=product["name"],
+                    plan_name=f"Manual ({duration_label})",
+                    channel_data=channel_data,
+                    settings_doc=settings_doc,
+                    order_id=f"manual:{action_id}",
+                    channel_role=channel_role,
+                )
+                delivered_count += int(bool(delivered))
             channel_status = (
-                "ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ᴅᴇʟɪᴠᴇʀᴇᴅ." if delivered else "ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ᴅᴇʟɪᴠᴇʀʏ ᴡᴀs ǫᴜᴇᴜᴇᴅ ғᴏʀ ʀᴇᴛʀʏ."
+                "ᴍᴀɪɴ + ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss ᴘʀᴏᴄᴇssᴇᴅ."
+                if len(channel_specs) > 1
+                else "ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ᴘʀᴏᴄᴇssᴇᴅ."
             )
+            if delivered_count == 0:
+                channel_status += " ᴅᴇʟɪᴠᴇʀʏ ɪs ǫᴜᴇᴜᴇᴅ/ᴀʟʀᴇᴀᴅʏ ᴀᴄᴛɪᴠᴇ."
         except Exception:  # noqa: BLE001
             log.exception("premium_manual: channel delivery failed for manual grant.")
             channel_status = "ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ᴅᴇʟɪᴠᴇʀʏ ғᴀɪʟᴇᴅ (ᴍᴇᴍʙᴇʀsʜɪᴘ ᴡᴀs sᴛɪʟʟ ɢʀᴀɴᴛᴇᴅ)."
@@ -828,16 +843,30 @@ async def _execute_removepremium(client: Client, message: Message, staff_id: int
         return
 
     channel_status = "ɴᴏ ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴇᴅ ғᴏʀ ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ."
-    channel_data = await _catalog.get_product_access_channel(product_id)
-    if channel_data:
+    channel_specs = []
+    main_channel = await _catalog.get_product_access_channel(product_id)
+    backup_channel = await _catalog.get_product_backup_channel(product_id)
+    if main_channel:
+        channel_specs.append(main_channel)
+    if backup_channel and (not main_channel or backup_channel.get("channel_id") != main_channel.get("channel_id")):
+        channel_specs.append(backup_channel)
+
+    if channel_specs:
         try:
-            record = await _ca.get_access_by_membership_and_channel(
-                membership["_id"], channel_data["channel_id"]
-            )
-            if record is not None and record.get("status") != "revoked":
-                await revoke_channel_access_record(client, record)
-                channel_status = "ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ʀᴇᴠᴏᴋᴇᴅ."
-            elif record is not None:
+            revoked_count = 0
+            already_count = 0
+            for channel_data in channel_specs:
+                record = await _ca.get_access_by_membership_and_channel(
+                    membership["_id"], channel_data["channel_id"]
+                )
+                if record is not None and record.get("status") != "revoked":
+                    await revoke_channel_access_record(client, record)
+                    revoked_count += 1
+                elif record is not None:
+                    already_count += 1
+            if revoked_count:
+                channel_status = f"{revoked_count} ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ʀᴇᴄᴏʀᴅ(s) ʀᴇᴠᴏᴋᴇᴅ."
+            elif already_count:
                 channel_status = "ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ᴡᴀs ᴀʟʀᴇᴀᴅʏ ʀᴇᴠᴏᴋᴇᴅ."
         except Exception:  # noqa: BLE001
             log.exception("premium_manual: channel revoke failed for manual removal.")

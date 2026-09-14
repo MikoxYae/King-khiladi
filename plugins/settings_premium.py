@@ -177,7 +177,10 @@ def build_product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton("ᴀᴅᴅ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{code}"),
         ],
         [
-            InlineKeyboardButton("ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:{code}"),
+            InlineKeyboardButton("ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:{code}"),
+            InlineKeyboardButton("ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:backup_channel:{code}"),
+        ],
+        [
             InlineKeyboardButton("ᴅᴇᴍᴏ", callback_data=f"settings:demo:{code}"),
         ],
     ]
@@ -195,13 +198,16 @@ def build_product_detail_text(product: dict) -> str:
     poster = "sᴇᴛ" if product.get("poster_file_id") else "ɴᴏᴛ sᴇᴛ"
     details = "sᴇᴛ (ʀɪᴄʜ ᴛᴇxᴛ)" if (product.get("details_html") or "").strip() else ("sᴇᴛ" if (product.get("details_text") or "").strip() else "ɴᴏᴛ sᴇᴛ")
     channel = product.get("access_channel") or {}
+    backup_channel = product.get("backup_channel") or {}
     channel_text = safe_text(channel.get("channel_title") or "ɴᴏᴛ sᴇᴛ")
+    backup_text = safe_text(backup_channel.get("channel_title") or "ɴᴏᴛ sᴇᴛ")
     return (
         f"<b>{safe_text(product.get('name') or '')}</b>\n\n"
         f"<b>sᴛᴀᴛᴜs:</b> {status}\n"
         f"<b>ᴘᴏsᴛᴇʀ:</b> {poster}\n"
         f"<b>ᴅᴇᴛᴀɪʟs:</b> {details}\n"
-        f"<b>ᴄʜᴀɴɴᴇʟ:</b> {channel_text}"
+        f"<b>ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ:</b> {channel_text}\n"
+        f"<b>ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ:</b> {backup_text}"
     )
 
 

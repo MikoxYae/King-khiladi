@@ -874,7 +874,12 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
 
 @Client.on_callback_query(filters.regex("^buy:support$"))
 async def buy_support_callback(client: Client, callback_query: CallbackQuery) -> None:
-    """Fallback handler for old QR messages that still use callback_data buttons."""
+    """Recover old callback-based Support buttons.
+
+    Older QR messages used callback-data Support buttons. Clicking one now
+    sends the buyer a normal URL button. New QR messages already use direct
+    ``url=`` buttons.
+    """
     current_settings = await settings.get_settings()
     support_url = settings.build_support_url(current_settings)
     if support_url is None:
@@ -884,10 +889,21 @@ async def buy_support_callback(client: Client, callback_query: CallbackQuery) ->
         return
 
     try:
-        await callback_query.answer(url=support_url)
-    except RPCError as error:
-        log.warning("Could not open support link (%s).", type(error).__name__)
-        await safe_answer_callback(callback_query)
+        await client.send_message(
+            callback_query.from_user.id,
+            "<b>sᴜᴘᴘᴏʀᴛ</b>\n\n<b>ᴛᴀᴘ ᴛʜᴇ ʙᴜᴛᴛᴏɴ ʙᴇʟᴏᴡ ᴛᴏ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.</b>",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", url=support_url)]]
+            ),
+        )
+        await safe_answer_callback(callback_query, "sᴜᴘᴘᴏʀᴛ ʟɪɴᴋ sᴇɴᴛ.")
+    except (RPCError, ValueError, TypeError, OSError) as error:
+        log.warning("Could not send support link (%s).", type(error).__name__)
+        await safe_answer_callback(
+            callback_query,
+            "sᴜᴘᴘᴏʀᴛ ʟɪɴᴋ ᴄᴏᴜʟᴅ ɴᴏᴛ ʙᴇ ᴏᴘᴇɴᴇᴅ. ᴘʟᴇᴀsᴇ ᴛʀʏ ᴀɢᴀɪɴ.",
+            show_alert=True,
+        )
 
 
 @Client.on_message(

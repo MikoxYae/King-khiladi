@@ -1,29 +1,23 @@
-"""Settings > Premium > Product > Access Channel configuration.
+"""Settings > Premium > Product channel configuration.
 
-Allows admins to configure a product-specific Telegram channel.
+Each premium product may have two independently managed channels:
 
-Callback pattern:
-  settings:channel:{product_code}            -- channel config screen
-  settings:channel:set:{product_code}        -- start set-channel input flow
-  settings:channel:test:{product_code}       -- re-validate current channel
-  settings:channel:remove:{product_code}     -- remove channel from product
+* ``access_channel``  -- the main premium channel.
+* ``backup_channel``  -- an optional safety/backup channel.
 
-Input flow:
-  flow = "set_channel_id", step = "awaiting_id"
-  session data = {"product_code": code}
-  return_view  = "product_channel:{code}"
-
-All multi-step flows reuse and edit the same persistent Settings message.
-Admin input messages are deleted best-effort.
-Cancel returns to the product channel screen.
+When a buyer's payment is fulfilled, access is delivered to every configured
+channel.  The backup channel therefore already contains paid users before the
+main channel is ever banned.  Adding/replacing either channel later also
+reconciles all currently-active buyers automatically.
 """
+
+from __future__ import annotations
 
 import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from bson import ObjectId
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -37,26 +31,68 @@ from plugins._menu import (
     safe_answer_callback,
 )
 from plugins._settings_flow import delete_user_input, edit_session_menu
+from services.channel_migration import (
+    sync_product_backup_channel_access,
+    sync_product_channel_access,
+)
 from services.channel_service import ChannelValidationError, validate_channel
-from services.channel_migration import sync_product_channel_access
 from utils import safe_text
 
 log = logging.getLogger("miko")
 
 
-async def _sync_existing_buyers_after_channel_change(client: Client, product_code: str) -> None:
-    """Best-effort immediate propagation after a channel is added/replaced.
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
 
-    The periodic channel sweep runs the same reconciliation as crash recovery,
-    so a restart during this task cannot permanently miss any active buyer.
+
+def _channel_kind_meta(kind: str) -> tuple[str, str, str, str]:
+    """Return (field, title, callback_prefix, flow_name) for a channel kind."""
+    if kind == "backup":
+        return (
+            "backup_channel",
+            "ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ",
+            "backup_channel",
+            "set_backup_channel_id",
+        )
+    return (
+        "access_channel",
+        "ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ",
+        "channel",
+        "set_channel_id",
+    )
+
+
+async def _sync_existing_buyers_after_channel_change(
+    client: Client,
+    product_code: str,
+    *,
+    kind: str,
+) -> None:
+    """Best-effort immediate propagation after main/backup channel changes.
+
+    The periodic channel sweep performs the same reconciliation, so a restart
+    during this task cannot permanently miss an active buyer.
     """
     try:
         product = await catalog.get_product_by_code(product_code)
-        if product is None or product.get("deleted") or not product.get("access_channel"):
+        if product is None or product.get("deleted"):
             return
-        stats = await sync_product_channel_access(client, product=product)
+
+        if kind == "backup":
+            if not product.get("backup_channel"):
+                return
+            stats = await sync_product_backup_channel_access(client, product=product)
+            label = "backup"
+        else:
+            if not product.get("access_channel"):
+                return
+            stats = await sync_product_channel_access(client, product=product)
+            label = "main"
+
         log.info(
-            "Premium channel sync completed for product %s: eligible=%s missing=%s delivered=%s failed=%s",
+            "Premium %s channel sync completed for product %s: eligible=%s missing=%s delivered=%s failed=%s",
+            label,
             product_code,
             stats["eligible"],
             stats["missing"],
@@ -64,60 +100,131 @@ async def _sync_existing_buyers_after_channel_change(client: Client, product_cod
             stats["failed"],
         )
     except Exception:  # noqa: BLE001
-        log.exception("Premium channel sync failed for product %s; periodic recovery will retry.", product_code)
-
-
-# ---------------------------------------------------------------------------
-# Channel screen builder
-# ---------------------------------------------------------------------------
-
-def _channel_status_text(product: dict, channel: Optional[dict]) -> str:
-    name_line = f"<b>Product:</b> {safe_text(product['name'])}"
-    if channel is None:
-        return (
-            f"{name_line}\n"
-            "<b>Channel Status:</b> Not Configured\n\n"
-            "<b>sᴇᴛ ᴀ ᴄʜᴀɴɴᴇʟ ᴛᴏ ᴇɴᴀʙʟᴇ ᴀᴄᴄᴇss ᴅᴇʟɪᴠᴇʀʏ.</b>"
+        log.exception(
+            "Premium %s channel sync failed for product %s; periodic recovery will retry.",
+            kind,
+            product_code,
         )
-    can_invite = "Available" if channel.get("bot_can_invite_users") else "Missing"
-    can_restrict = "Available" if channel.get("bot_can_restrict_members") else "Missing"
+
+
+def _channel_status_text(product: dict, channel: Optional[dict], *, kind: str) -> str:
+    _field, title, _prefix, _flow = _channel_kind_meta(kind)
+    name_line = f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(product['name'])}"
+
+    if channel is None:
+        if kind == "backup":
+            explanation = (
+                "<blockquote>"
+                "ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ ɪs ᴏᴘᴛɪᴏɴᴀʟ. ɪғ ʏᴏᴜ ᴀᴅᴅ ɪᴛ, ᴇᴠᴇʀʏ ɴᴇᴡ ᴘᴀɪᴅ ᴜsᴇʀ "
+                "ᴡɪʟʟ ʀᴇᴄᴇɪᴠᴇ ʙᴏᴛʜ ᴍᴀɪɴ + ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss. ᴄᴜʀʀᴇɴᴛ ᴀᴄᴛɪᴠᴇ ᴜsᴇʀs "
+                "ᴡɪʟʟ ᴀʟsᴏ ʙᴇ sʏɴᴄᴇᴅ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ."
+                "</blockquote>"
+            )
+        else:
+            explanation = (
+                "<blockquote>"
+                "sᴇᴛ ᴛʜᴇ ᴍᴀɪɴ ᴘʀᴇᴍɪᴜᴍ ᴄʜᴀɴɴᴇʟ. ɪғ ʏᴏᴜ ʀᴇᴘʟᴀᴄᴇ ɪᴛ ʟᴀᴛᴇʀ, "
+                "ᴀʟʟ ᴄᴜʀʀᴇɴᴛʟʏ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs ᴡɪʟʟ ʙᴇ sʏɴᴄᴇᴅ ᴛᴏ ᴛʜᴇ ɴᴇᴡ ᴄʜᴀɴɴᴇʟ."
+                "</blockquote>"
+            )
+        return (
+            f"{name_line}\n\n"
+            f"<b>{title}</b>\n"
+            "<b>sᴛᴀᴛᴜs:</b> ɴᴏᴛ sᴇᴛ\n\n"
+            f"{explanation}"
+        )
+
+    can_invite = "ᴀᴠᴀɪʟᴀʙʟᴇ" if channel.get("bot_can_invite_users") else "ᴍɪssɪɴɢ"
+    can_restrict = "ᴀᴠᴀɪʟᴀʙʟᴇ" if channel.get("bot_can_restrict_members") else "ᴍɪssɪɴɢ"
+    extra = (
+        "<blockquote>"
+        "ᴘᴀɪᴅ ᴜsᴇʀs ʀᴇᴄᴇɪᴠᴇ ᴛʜɪs ʙᴀᴄᴋᴜᴘ ʟɪɴᴋ ᴀʟᴏɴɢ ᴡɪᴛʜ ᴛʜᴇ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ, "
+        "sᴏ ᴛʜᴇʏ ᴀʟʀᴇᴀᴅʏ ʜᴀᴠᴇ ᴀ sᴀғᴇ ᴄʜᴀɴɴᴇʟ ɪғ ᴛʜᴇ ᴍᴀɪɴ ᴏɴᴇ ɪs ʙᴀɴɴᴇᴅ."
+        "</blockquote>"
+        if kind == "backup"
+        else (
+            "<blockquote>"
+            "ʀᴇᴘʟᴀᴄɪɴɢ ᴛʜᴇ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ ᴡɪʟʟ ᴀᴜᴛᴏ-sʏɴᴄ ᴀʟʟ ᴄᴜʀʀᴇɴᴛʟʏ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs."
+            "</blockquote>"
+        )
+    )
     return (
-        f"{name_line}\n"
-        "<b>Channel Status:</b> Configured\n"
-        f"<b>Channel Title:</b> {safe_text(channel.get('channel_title', 'Unknown'))}\n"
-        f"<b>Channel ID:</b> {channel.get('channel_id', 'Unknown')}\n"
-        f"<b>Invite Permission:</b> {can_invite}\n"
-        f"<b>Remove Permission:</b> {can_restrict}\n\n"
-        "<b>ʙᴀᴄᴋᴜᴘ/ʀᴇᴘʟᴀᴄᴇᴍᴇɴᴛ:</b> ɪғ ʏᴏᴜ sᴇᴛ ᴀ ᴅɪғғᴇʀᴇɴᴛ ᴄʜᴀɴɴᴇʟ ʟᴀᴛᴇʀ, ᴀʟʟ ᴄᴜʀʀᴇɴᴛʟʏ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs ᴡɪʟʟ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ ʀᴇᴄᴇɪᴠᴇ ᴀᴄᴄᴇss ᴛᴏ ᴛʜᴇ ɴᴇᴡ ᴄʜᴀɴɴᴇʟ."
+        f"{name_line}\n\n"
+        f"<b>{title}</b>\n"
+        "<b>sᴛᴀᴛᴜs:</b> ᴄᴏɴғɪɢᴜʀᴇᴅ\n"
+        f"<b>ᴄʜᴀɴɴᴇʟ ɴᴀᴍᴇ:</b> {safe_text(channel.get('channel_title', 'ᴜɴᴋɴᴏᴡɴ'))}\n"
+        f"<b>ᴄʜᴀɴɴᴇʟ ɪᴅ:</b> <code>{channel.get('channel_id', 'ᴜɴᴋɴᴏᴡɴ')}</code>\n"
+        f"<b>ɪɴᴠɪᴛᴇ ᴘᴇʀᴍɪssɪᴏɴ:</b> {can_invite}\n"
+        f"<b>ʀᴇᴍᴏᴠᴇ ᴘᴇʀᴍɪssɪᴏɴ:</b> {can_restrict}\n\n"
+        f"{extra}"
     )
 
 
-def _channel_keyboard(product_code: str, has_channel: bool) -> InlineKeyboardMarkup:
+def _channel_keyboard(product_code: str, has_channel: bool, *, kind: str) -> InlineKeyboardMarkup:
+    _field, _title, prefix, _flow = _channel_kind_meta(kind)
+    if kind == "backup":
+        set_label = "sᴇᴛ / ʀᴇᴘʟᴀᴄᴇ ʙᴀᴄᴋᴜᴘ"
+        test_label = "ᴛᴇsᴛ ʙᴀᴄᴋᴜᴘ"
+        remove_label = "ʀᴇᴍᴏᴠᴇ ʙᴀᴄᴋᴜᴘ"
+    else:
+        set_label = "sᴇᴛ / ʀᴇᴘʟᴀᴄᴇ ᴍᴀɪɴ"
+        test_label = "ᴛᴇsᴛ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ"
+        remove_label = "ʀᴇᴍᴏᴠᴇ ᴍᴀɪɴ"
+
     rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("sᴇᴛ / ʀᴇᴘʟᴀᴄᴇ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:set:{product_code}")],
+        [InlineKeyboardButton(set_label, callback_data=f"settings:{prefix}:set:{product_code}")],
     ]
     if has_channel:
-        rows.append([InlineKeyboardButton("ᴛᴇsᴛ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:test:{product_code}")])
-        rows.append([InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ ᴄʜᴀɴɴᴇʟ", callback_data=f"settings:channel:remove:{product_code}")])
+        rows.append([InlineKeyboardButton(test_label, callback_data=f"settings:{prefix}:test:{product_code}")])
+        rows.append([InlineKeyboardButton(remove_label, callback_data=f"settings:{prefix}:remove:{product_code}")])
     rows.append([InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:product:{product_code}")])
     return InlineKeyboardMarkup(rows)
 
 
-async def build_channel_screen(
-    product: dict,
-) -> tuple[str, InlineKeyboardMarkup]:
+async def build_channel_screen(product: dict) -> tuple[str, InlineKeyboardMarkup]:
     channel = product.get("access_channel")
-    text = _channel_status_text(product, channel)
-    keyboard = _channel_keyboard(product["code"], has_channel=channel is not None)
-    return text, keyboard
+    return (
+        _channel_status_text(product, channel, kind="main"),
+        _channel_keyboard(product["code"], has_channel=channel is not None, kind="main"),
+    )
+
+
+async def build_backup_channel_screen(product: dict) -> tuple[str, InlineKeyboardMarkup]:
+    channel = product.get("backup_channel")
+    return (
+        _channel_status_text(product, channel, kind="backup"),
+        _channel_keyboard(product["code"], has_channel=channel is not None, kind="backup"),
+    )
+
+
+async def _load_product_or_alert(callback_query: CallbackQuery, code: str) -> Optional[dict]:
+    product = await catalog.get_product_by_code(code)
+    if product is None or product.get("deleted"):
+        await safe_answer_callback(
+            callback_query,
+            "ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.",
+            show_alert=True,
+        )
+        return None
+    return product
 
 
 # ---------------------------------------------------------------------------
-# Callbacks
+# Screen callbacks
 # ---------------------------------------------------------------------------
+
 
 @Client.on_callback_query(filters.regex(r"^settings:channel:([0-9a-f]{6})$"))
 async def settings_channel_view_callback(client: Client, callback_query: CallbackQuery) -> None:
+    await _view_channel(client, callback_query, kind="main")
+
+
+@Client.on_callback_query(filters.regex(r"^settings:backup_channel:([0-9a-f]{6})$"))
+async def settings_backup_channel_view_callback(client: Client, callback_query: CallbackQuery) -> None:
+    await _view_channel(client, callback_query, kind="backup")
+
+
+async def _view_channel(client: Client, callback_query: CallbackQuery, *, kind: str) -> None:
     if not await require_staff_callback(callback_query):
         return
     message = callback_query.message
@@ -131,12 +238,29 @@ async def settings_channel_view_callback(client: Client, callback_query: Callbac
         return
 
     await safe_answer_callback(callback_query)
-    text, keyboard = await build_channel_screen(product)
+    if kind == "backup":
+        text, keyboard = await build_backup_channel_screen(product)
+    else:
+        text, keyboard = await build_channel_screen(product)
     await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
+
+
+# ---------------------------------------------------------------------------
+# Set callbacks
+# ---------------------------------------------------------------------------
 
 
 @Client.on_callback_query(filters.regex(r"^settings:channel:set:([0-9a-f]{6})$"))
 async def settings_channel_set_callback(client: Client, callback_query: CallbackQuery) -> None:
+    await _start_set_channel(client, callback_query, kind="main")
+
+
+@Client.on_callback_query(filters.regex(r"^settings:backup_channel:set:([0-9a-f]{6})$"))
+async def settings_backup_channel_set_callback(client: Client, callback_query: CallbackQuery) -> None:
+    await _start_set_channel(client, callback_query, kind="backup")
+
+
+async def _start_set_channel(client: Client, callback_query: CallbackQuery, *, kind: str) -> None:
     if not await require_staff_callback(callback_query):
         return
     message = callback_query.message
@@ -149,23 +273,32 @@ async def settings_channel_set_callback(client: Client, callback_query: Callback
     if product is None:
         return
 
+    _field, title, _prefix, flow_name = _channel_kind_meta(kind)
+    return_view = f"product_backup_channel:{code}" if kind == "backup" else f"product_channel:{code}"
     await start_session(
         callback_query.from_user.id,
-        flow="set_channel_id",
+        flow=flow_name,
         step="awaiting_id",
         data={"product_code": code},
         menu_chat_id=message.chat.id,
         menu_message_id=message.id,
-        return_view=f"product_channel:{code}",
+        return_view=return_view,
     )
     await safe_answer_callback(callback_query)
+    note = (
+        "<blockquote>ᴛʜɪs ᴍᴜsᴛ ʙᴇ ᴅɪғғᴇʀᴇɴᴛ ғʀᴏᴍ ᴛʜᴇ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ.</blockquote>\n\n"
+        if kind == "backup"
+        else ""
+    )
     await edit_menu_message(
         message,
         caption_or_text=(
             f"<b>{safe_text(product['name'])}</b>\n\n"
-            "<b>sᴇᴛ ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ</b>\n\n"
-            "<b>sᴇɴᴅ ᴛʜᴇ ᴄʜᴀɴɴᴇʟ ɪᴅ</b> (e.g. -1001234567890 or 1234567890), "
-            "ᴏʀ /cancel."
+            f"<b>sᴇᴛ {title}</b>\n\n"
+            f"{note}"
+            "<b>sᴇɴᴅ ᴛʜᴇ ɴᴜᴍᴇʀɪᴄ ᴄʜᴀɴɴᴇʟ ɪᴅ</b>\n"
+            "ᴇxᴀᴍᴘʟᴇ: <code>-1001234567890</code>\n\n"
+            "ᴛʜᴇ ʙᴏᴛ ᴍᴜsᴛ ʙᴇ ᴀɴ ᴀᴅᴍɪɴ ᴡɪᴛʜ ɪɴᴠɪᴛᴇ + ʀᴇsᴛʀɪᴄᴛ ᴘᴇʀᴍɪssɪᴏɴs."
         ),
         keyboard=InlineKeyboardMarkup(
             [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
@@ -173,8 +306,22 @@ async def settings_channel_set_callback(client: Client, callback_query: Callback
     )
 
 
+# ---------------------------------------------------------------------------
+# Test callbacks
+# ---------------------------------------------------------------------------
+
+
 @Client.on_callback_query(filters.regex(r"^settings:channel:test:([0-9a-f]{6})$"))
 async def settings_channel_test_callback(client: Client, callback_query: CallbackQuery) -> None:
+    await _test_channel(client, callback_query, kind="main")
+
+
+@Client.on_callback_query(filters.regex(r"^settings:backup_channel:test:([0-9a-f]{6})$"))
+async def settings_backup_channel_test_callback(client: Client, callback_query: CallbackQuery) -> None:
+    await _test_channel(client, callback_query, kind="backup")
+
+
+async def _test_channel(client: Client, callback_query: CallbackQuery, *, kind: str) -> None:
     if not await require_staff_callback(callback_query):
         return
     message = callback_query.message
@@ -187,54 +334,66 @@ async def settings_channel_test_callback(client: Client, callback_query: Callbac
     if product is None:
         return
 
-    channel = product.get("access_channel")
+    field, _title, _prefix, _flow = _channel_kind_meta(kind)
+    channel = product.get(field)
     if channel is None:
         await safe_answer_callback(callback_query, "ɴᴏ ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴇᴅ.", show_alert=True)
         return
 
     await safe_answer_callback(callback_query)
-
-    # Re-validate the stored channel ID.
-    channel_id: int = channel["channel_id"]
     try:
-        result = await validate_channel(client, str(channel_id))
-        # Update the stored validation data.
+        result = await validate_channel(client, str(channel["channel_id"]))
         updated_channel = dict(channel)
-        updated_channel.update({
-            "bot_can_invite_users": result["bot_can_invite_users"],
-            "bot_can_restrict_members": result["bot_can_restrict_members"],
-            "validated_at": result["validated_at"],
-            "channel_title": result["channel_title"],
-            "channel_username": result.get("channel_username"),
-        })
-        await catalog.set_product_access_channel(
-            product["_id"], updated_channel, callback_query.from_user.id
+        updated_channel.update(
+            {
+                "bot_can_invite_users": result["bot_can_invite_users"],
+                "bot_can_restrict_members": result["bot_can_restrict_members"],
+                "validated_at": result["validated_at"],
+                "channel_title": result["channel_title"],
+                "channel_username": result.get("channel_username"),
+            }
         )
-        product["access_channel"] = updated_channel
-        text, keyboard = await build_channel_screen(product)
+        if kind == "backup":
+            await catalog.set_product_backup_channel(product["_id"], updated_channel, callback_query.from_user.id)
+        else:
+            await catalog.set_product_access_channel(product["_id"], updated_channel, callback_query.from_user.id)
+        product[field] = updated_channel
         status_note = "\n\n<b>ᴄʜᴀɴɴᴇʟ ᴠᴀʟɪᴅᴀᴛᴇᴅ ᴏᴋ.</b>"
     except ChannelValidationError as exc:
-        # Update stored flags to reflect current failure.
         updated_channel = dict(channel)
         updated_channel["bot_can_invite_users"] = False
         updated_channel["bot_can_restrict_members"] = False
         updated_channel["validated_at"] = datetime.now(timezone.utc)
-        await catalog.set_product_access_channel(
-            product["_id"], updated_channel, callback_query.from_user.id
-        )
-        product["access_channel"] = updated_channel
-        text, keyboard = await build_channel_screen(product)
+        if kind == "backup":
+            await catalog.set_product_backup_channel(product["_id"], updated_channel, callback_query.from_user.id)
+        else:
+            await catalog.set_product_access_channel(product["_id"], updated_channel, callback_query.from_user.id)
+        product[field] = updated_channel
         status_note = f"\n\n<b>ᴛᴇsᴛ ғᴀɪʟᴇᴅ:</b> {safe_text(str(exc))}"
 
-    await edit_menu_message(
-        message,
-        caption_or_text=text + status_note,
-        keyboard=keyboard,
-    )
+    if kind == "backup":
+        text, keyboard = await build_backup_channel_screen(product)
+    else:
+        text, keyboard = await build_channel_screen(product)
+    await edit_menu_message(message, caption_or_text=text + status_note, keyboard=keyboard)
+
+
+# ---------------------------------------------------------------------------
+# Remove callbacks
+# ---------------------------------------------------------------------------
 
 
 @Client.on_callback_query(filters.regex(r"^settings:channel:remove:([0-9a-f]{6})$"))
 async def settings_channel_remove_callback(client: Client, callback_query: CallbackQuery) -> None:
+    await _remove_channel(client, callback_query, kind="main")
+
+
+@Client.on_callback_query(filters.regex(r"^settings:backup_channel:remove:([0-9a-f]{6})$"))
+async def settings_backup_channel_remove_callback(client: Client, callback_query: CallbackQuery) -> None:
+    await _remove_channel(client, callback_query, kind="backup")
+
+
+async def _remove_channel(client: Client, callback_query: CallbackQuery, *, kind: str) -> None:
     if not await require_staff_callback(callback_query):
         return
     message = callback_query.message
@@ -246,31 +405,46 @@ async def settings_channel_remove_callback(client: Client, callback_query: Callb
     product = await _load_product_or_alert(callback_query, code)
     if product is None:
         return
-
-    # Re-check admin permission before final removal.
     if not await is_staff(callback_query.from_user.id):
         await safe_answer_callback(callback_query, "ᴀᴜᴛʜᴏʀɪᴢᴀᴛɪᴏɴ ʀᴇᴠᴏᴋᴇᴅ.", show_alert=True)
         return
 
     await safe_answer_callback(callback_query)
-    await catalog.remove_product_access_channel(product["_id"], callback_query.from_user.id)
+    if kind == "backup":
+        await catalog.remove_product_backup_channel(product["_id"], callback_query.from_user.id)
+    else:
+        await catalog.remove_product_access_channel(product["_id"], callback_query.from_user.id)
 
-    # Reload and show updated screen.
     product = await catalog.get_product_by_code(code)
     if product is None:
         return
-    text, keyboard = await build_channel_screen(product)
+    if kind == "backup":
+        text, keyboard = await build_backup_channel_screen(product)
+    else:
+        text, keyboard = await build_channel_screen(product)
     await edit_menu_message(message, caption_or_text=text, keyboard=keyboard)
 
 
 # ---------------------------------------------------------------------------
-# Input handler (registered in settings_input.py)
+# Input handlers (registered in settings_input.py)
 # ---------------------------------------------------------------------------
 
-async def handle_set_channel_id_input(
-    client: Client, message: Message, session: dict
+
+async def handle_set_channel_id_input(client: Client, message: Message, session: dict) -> None:
+    await _handle_set_channel_id_input(client, message, session, kind="main")
+
+
+async def handle_set_backup_channel_id_input(client: Client, message: Message, session: dict) -> None:
+    await _handle_set_channel_id_input(client, message, session, kind="backup")
+
+
+async def _handle_set_channel_id_input(
+    client: Client,
+    message: Message,
+    session: dict,
+    *,
+    kind: str,
 ) -> None:
-    """Handle the admin's channel ID message in the set-channel flow."""
     raw = (message.text or "").strip()
     await delete_user_input(message)
 
@@ -289,7 +463,7 @@ async def handle_set_channel_id_input(
         )
         return
 
-    # Validate channel.
+    _field, title, _prefix, _flow = _channel_kind_meta(kind)
     try:
         result = await validate_channel(client, raw)
     except ChannelValidationError as exc:
@@ -298,7 +472,7 @@ async def handle_set_channel_id_input(
             session,
             caption_or_text=(
                 f"<b>{safe_text(product['name'])}</b>\n\n"
-                f"<b>sᴇᴛ ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ</b>\n\n"
+                f"<b>sᴇᴛ {title}</b>\n\n"
                 f"<b>ɪɴᴠᴀʟɪᴅ:</b> {safe_text(str(exc))}\n\n"
                 "<b>sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴜᴍᴇʀɪᴄ ᴄʜᴀɴɴᴇʟ ɪᴅ, ᴏʀ /cancel.</b>"
             ),
@@ -309,13 +483,33 @@ async def handle_set_channel_id_input(
         )
         return
 
-    # Re-check admin permission before saving.
+    # Main and backup must never point to the same Telegram chat.
+    other_field = "access_channel" if kind == "backup" else "backup_channel"
+    other_channel = product.get(other_field) or {}
+    if other_channel.get("channel_id") == result["channel_id"]:
+        other_label = "ᴍᴀɪɴ" if kind == "backup" else "ʙᴀᴄᴋᴜᴘ"
+        await edit_session_menu(
+            client,
+            session,
+            caption_or_text=(
+                f"<b>{safe_text(product['name'])}</b>\n\n"
+                f"<b>sᴇᴛ {title}</b>\n\n"
+                f"<blockquote>ᴛʜɪs ᴄʜᴀɴɴᴇʟ ɪs ᴀʟʀᴇᴀᴅʏ sᴇᴛ ᴀs ᴛʜᴇ {other_label} ᴄʜᴀɴɴᴇʟ. "
+                "ᴘʟᴇᴀsᴇ sᴇɴᴅ ᴀ ᴅɪғғᴇʀᴇɴᴛ ᴄʜᴀɴɴᴇʟ ɪᴅ.</blockquote>"
+            ),
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+            fallback_user_id=message.from_user.id,
+        )
+        return
+
     if not await is_staff(message.from_user.id):
         await clear_session(message.from_user.id)
         return
 
-    # Build and save channel data.
-    previous_channel = product.get("access_channel") or {}
+    field, _title, _prefix, _flow = _channel_kind_meta(kind)
+    previous_channel = product.get(field) or {}
     previous_channel_id = previous_channel.get("channel_id")
     channel_data: dict[str, Any] = {
         "channel_id": result["channel_id"],
@@ -327,31 +521,41 @@ async def handle_set_channel_id_input(
         "bot_can_invite_users": result["bot_can_invite_users"],
         "bot_can_restrict_members": result["bot_can_restrict_members"],
     }
-    await catalog.set_product_access_channel(product["_id"], channel_data, message.from_user.id)
+
+    if kind == "backup":
+        await catalog.set_product_backup_channel(product["_id"], channel_data, message.from_user.id)
+    else:
+        await catalog.set_product_access_channel(product["_id"], channel_data, message.from_user.id)
 
     await clear_session(message.from_user.id)
 
-    # Adding a channel later, or replacing a banned channel, must not force
-    # existing paid users to purchase again. Start an immediate sync now;
-    # the periodic recovery sweep also reconciles this after restarts.
     channel_changed = previous_channel_id != channel_data["channel_id"]
     if channel_changed:
         asyncio.create_task(
-            _sync_existing_buyers_after_channel_change(client, product_code),
-            name=f"premium-channel-sync-{product_code}",
+            _sync_existing_buyers_after_channel_change(client, product_code, kind=kind),
+            name=f"premium-{kind}-channel-sync-{product_code}",
         )
 
-    # Reload and show updated channel screen.
     product = await catalog.get_product_by_code(product_code)
     if product is None:
         return
-    text, keyboard = await build_channel_screen(product)
-    sync_note = (
-        "\n\n<b>ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>\n"
-        "<b>ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs ᴀʀᴇ ʙᴇɪɴɢ sʏɴᴄᴇᴅ ᴛᴏ ᴛʜɪs ᴄʜᴀɴɴᴇʟ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ.</b>"
-        if channel_changed
-        else "\n\n<b>ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>"
-    )
+    if kind == "backup":
+        text, keyboard = await build_backup_channel_screen(product)
+        sync_note = (
+            "\n\n<b>ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>\n"
+            "<blockquote>ᴀʟʟ ᴄᴜʀʀᴇɴᴛʟʏ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs ᴀʀᴇ ʙᴇɪɴɢ sʏɴᴄᴇᴅ ᴛᴏ ᴛʜɪs ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ.</blockquote>"
+            if channel_changed
+            else "\n\n<b>ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>"
+        )
+    else:
+        text, keyboard = await build_channel_screen(product)
+        sync_note = (
+            "\n\n<b>ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>\n"
+            "<blockquote>ᴀʟʟ ᴄᴜʀʀᴇɴᴛʟʏ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀs ᴀʀᴇ ʙᴇɪɴɢ sʏɴᴄᴇᴅ ᴛᴏ ᴛʜɪs ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ.</blockquote>"
+            if channel_changed
+            else "\n\n<b>ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ sᴀᴠᴇᴅ.</b>"
+        )
+
     await edit_session_menu(
         client,
         session,
@@ -359,19 +563,3 @@ async def handle_set_channel_id_input(
         keyboard=keyboard,
         fallback_user_id=message.from_user.id,
     )
-
-
-# ---------------------------------------------------------------------------
-# Helper
-# ---------------------------------------------------------------------------
-
-async def _load_product_or_alert(
-    callback_query: CallbackQuery, code: str
-) -> Optional[dict]:
-    product = await catalog.get_product_by_code(code)
-    if product is None or product.get("deleted"):
-        await safe_answer_callback(
-            callback_query, "ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.", show_alert=True
-        )
-        return None
-    return product

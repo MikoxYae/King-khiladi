@@ -281,6 +281,7 @@ class ChannelAccessSweep:
             },
             settings_doc=settings_doc,
             order_id=record.get("cycle_order_id"),
+            channel_role=record.get("channel_role") or "main",
         )
 
 

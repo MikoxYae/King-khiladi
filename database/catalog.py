@@ -391,6 +391,65 @@ async def remove_product_access_channel(product_id: ObjectId, actor_id: int) -> 
         raise RuntimeError("Failed to remove product access channel.") from error
 
 
+# --------------------------------------------------------- backup channel --
+
+async def get_product_backup_channel(product_id: ObjectId) -> Optional[dict[str, Any]]:
+    """Return the optional ``backup_channel`` sub-document for a product."""
+    try:
+        doc = await _products().find_one({"_id": product_id}, {"backup_channel": 1})
+    except PyMongoError as error:
+        raise RuntimeError("Failed to fetch product backup channel.") from error
+    if doc is None:
+        return None
+    return doc.get("backup_channel")
+
+
+async def set_product_backup_channel(
+    product_id: ObjectId,
+    channel_data: dict[str, Any],
+    actor_id: int,
+) -> None:
+    """Set or replace a product's optional backup premium channel."""
+    product = await get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        raise RuntimeError("Product not found.")
+    now = datetime.now(timezone.utc)
+    try:
+        await _products().update_one(
+            {"_id": product_id},
+            {"$set": {
+                "backup_channel": channel_data,
+                "updated_by": actor_id,
+                "updated_at": now,
+            }},
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to set product backup channel.") from error
+
+
+async def remove_product_backup_channel(product_id: ObjectId, actor_id: int) -> None:
+    """Remove the optional ``backup_channel`` configuration from a product.
+
+    Existing paid-user access records are intentionally retained until their
+    memberships expire, so removing/reconfiguring Settings never destroys a
+    buyer's already-paid entitlement unexpectedly.
+    """
+    product = await get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        raise RuntimeError("Product not found.")
+    now = datetime.now(timezone.utc)
+    try:
+        await _products().update_one(
+            {"_id": product_id},
+            {
+                "$unset": {"backup_channel": ""},
+                "$set": {"updated_by": actor_id, "updated_at": now},
+            },
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to remove product backup channel.") from error
+
+
 # ------------------------------------------------------------ product demo --
 
 async def get_product_demo(product_id: ObjectId) -> Optional[dict[str, Any]]:

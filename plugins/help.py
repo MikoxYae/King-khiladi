@@ -11,6 +11,7 @@ from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 import config
+from database import settings as settings_db
 from plugins._menu import (
     MENU_UNAVAILABLE_ALERT_TEXT,
     edit_menu_message,
@@ -27,6 +28,7 @@ HELP_CAPTION = """<b>ʜᴇʟᴘ ᴍᴇɴᴜ</b>
 
 <b>/start — ᴏᴘᴇɴ ᴛʜᴇ sᴛᴀʀᴛ ᴍᴇɴᴜ</b>
 <b>/help — ᴏᴘᴇɴ ᴛʜᴇ ʜᴇʟᴘ ᴍᴇɴᴜ</b>
+<b>/support — ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ</b>
 <b>/settings — ᴏᴘᴇɴ ᴛʜᴇ ᴀᴅᴍɪɴ sᴇᴛᴛɪɴɢs ᴘᴀɴᴇʟ (ᴏᴡɴᴇʀ/ᴀᴅᴍɪɴs ᴏɴʟʏ)</b>
 
 <b>ᴜsᴇ ᴛʜᴇ ʙᴜʏ ʙᴜᴛᴛᴏɴ ᴏɴ /start ᴛᴏ ᴠɪᴇᴡ ᴘʀᴇᴍɪᴜᴍ ᴘʟᴀɴs.</b>"""
@@ -116,4 +118,27 @@ async def back_start_callback(client: Client, callback_query: CallbackQuery) -> 
         message,
         caption_or_text=caption,
         keyboard=keyboard,
+    )
+
+
+@Client.on_message(
+    filters.command("support", prefixes=config.COMMAND_PREFIXES) & filters.private
+)
+async def support_command(client: Client, message: Message) -> None:
+    """Buyer-facing /support command using the same configured contact as QR/access buttons."""
+    if is_maintenance_blocked(message.from_user.id):
+        await message.reply_text(config.MAINTENANCE_TEXT)
+        return
+
+    current_settings = await settings_db.get_settings()
+    support_url = settings_db.build_support_url(current_settings)
+    if not support_url:
+        await message.reply_text("<b>sᴜᴘᴘᴏʀᴛ ɪs ɴᴏᴛ ᴄᴏɴғɪɢᴜʀᴇᴅ ʏᴇᴛ.</b>")
+        return
+
+    await message.reply_text(
+        "<b>sᴜᴘᴘᴏʀᴛ</b>\n\n<b>ᴛᴀᴘ ᴛʜᴇ ʙᴜᴛᴛᴏɴ ʙᴇʟᴏᴡ ᴛᴏ ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ.</b>",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("sᴜᴘᴘᴏʀᴛ", url=support_url)]]
+        ),
     )
