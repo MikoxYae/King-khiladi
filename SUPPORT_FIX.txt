@@ -1,9 +1,0 @@
-Support fix
-===========
-- Support can now be set with @username, username, t.me link, or numeric user ID.
-- Username-only support configs are now recognized.
-- Public username links are preferred for reliable inline buttons.
-- Settings > Support has a real Test Support Button action.
-- Legacy callback-based Support buttons now send a real URL button instead of relying on callback answer URL behavior.
-- Added buyer /support command.
-- Existing MongoDB support fields remain compatible; no migration is required.
