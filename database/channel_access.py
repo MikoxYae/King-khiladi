@@ -202,6 +202,37 @@ async def get_access_by_membership_and_channel(
         raise RuntimeError("Failed to fetch access record.") from error
 
 
+async def get_access_by_membership_role_and_order(
+    membership_id: ObjectId,
+    channel_role: str,
+    order_id: str,
+) -> Optional[dict[str, Any]]:
+    """Return the current access record for one delivery role/order cycle.
+
+    Used by the buyer UI merger so a previous backup entitlement from an old
+    order is never accidentally merged into a newer main-only purchase.
+    """
+    try:
+        return await _access().find_one(
+            {
+                "membership_id": membership_id,
+                "channel_role": channel_role,
+                "cycle_order_id": order_id,
+            }
+        )
+    except PyMongoError as error:
+        raise RuntimeError("Failed to fetch access record by role/order.") from error
+
+
+async def list_access_by_membership(membership_id: ObjectId) -> list[dict[str, Any]]:
+    """List all channel-access records attached to a membership."""
+    try:
+        cursor = _access().find({"membership_id": membership_id})
+        return await cursor.to_list(length=100)
+    except PyMongoError as error:
+        raise RuntimeError("Failed to list membership access records.") from error
+
+
 async def get_access_by_invite_link(invite_link: str) -> Optional[dict[str, Any]]:
     try:
         return await _access().find_one({"invite_link": invite_link})

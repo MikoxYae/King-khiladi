@@ -8,7 +8,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 
 import config
 from database import catalog
-from database.sessions import clear_session, start_session, update_session
+from database.sessions import clear_session, get_session, start_session, update_session
 from plugins._menu import MENU_UNAVAILABLE_ALERT_TEXT, edit_menu_message, require_staff_callback, safe_answer_callback
 from plugins._settings_flow import delete_user_input, edit_session_menu
 from utils import clean_display_text, safe_text
@@ -181,10 +181,6 @@ def build_product_detail_keyboard(product: dict) -> InlineKeyboardMarkup:
                 "ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ · sᴇᴛ" if (product.get("access_channel") or {}).get("channel_id") else "ᴀᴄᴄᴇss ᴄʜᴀɴɴᴇʟ · ᴀᴅᴅ",
                 callback_data=f"settings:channel:{code}",
             ),
-            InlineKeyboardButton(
-                "ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ · sᴇᴛ" if (product.get("backup_channel") or {}).get("channel_id") else "ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ · ᴀᴅᴅ",
-                callback_data=f"settings:backup_channel:{code}",
-            ),
         ],
         [
             InlineKeyboardButton("ᴅᴇᴍᴏ", callback_data=f"settings:demo:{code}"),
@@ -204,17 +200,15 @@ def build_product_detail_text(product: dict) -> str:
     poster = "sᴇᴛ" if product.get("poster_file_id") else "ɴᴏᴛ sᴇᴛ"
     details = "sᴇᴛ (ʀɪᴄʜ ᴛᴇxᴛ)" if (product.get("details_html") or "").strip() else ("sᴇᴛ" if (product.get("details_text") or "").strip() else "ɴᴏᴛ sᴇᴛ")
     channel = product.get("access_channel") or {}
-    backup_channel = product.get("backup_channel") or {}
     channel_text = safe_text(channel.get("channel_title") or "ɴᴏᴛ sᴇᴛ")
-    backup_text = safe_text(backup_channel.get("channel_title") or "ɴᴏᴛ sᴇᴛ")
     return (
         f"<b>{safe_text(product.get('name') or '')}</b>\n\n"
         f"<b>sᴛᴀᴛᴜs:</b> {status}\n"
         f"<b>ᴘᴏsᴛᴇʀ:</b> {poster}\n"
         f"<b>ᴅᴇᴛᴀɪʟs:</b> {details}\n"
-        f"<b>ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ:</b> {channel_text}\n"
-        f"<b>ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ:</b> {backup_text}\n"
-        f"<b>ʙᴀᴄᴋᴜᴘ ᴘʀᴏᴛᴇᴄᴛɪᴏɴ:</b> {'ᴏɴ' if backup_channel.get('channel_id') else 'ᴏғғ'}"
+        f"<b>ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ:</b> {channel_text}\n\n"
+        "<blockquote>ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss ɪs ɴᴏᴡ ᴄᴏɴғɪɢᴜʀᴇᴅ ᴘᴇʀ ᴘʟᴀɴ. "
+        "ᴏᴘᴇɴ ᴀ ᴘʟᴀɴ ᴛᴏ ᴀᴅᴅ / ʀᴇᴍᴏᴠᴇ ɪᴛ.</blockquote>"
     )
 
 
@@ -471,10 +465,14 @@ async def build_plans_list(product: dict) -> tuple[str, InlineKeyboardMarkup]:
         for plan in plans:
             duration = "ʟɪғᴇᴛɪᴍᴇ" if plan["is_lifetime"] else f"{plan['duration_days']}ᴅ"
             status = "ᴏɴ" if plan["enabled"] else "ᴏғғ"
+            backup = " · ʙᴋᴘ" if (
+                plan.get("backup_enabled")
+                and (plan.get("backup_channel") or {}).get("channel_id")
+            ) else ""
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"{plan['name']} · {duration} · ₹{plan['price']} · {status}",
+                        f"{plan['name']} · {duration} · ₹{plan['price']} · {status}{backup}",
                         callback_data=f"settings:premium:plan:{plan['code']}",
                     )
                 ]
@@ -619,7 +617,7 @@ async def handle_add_plan_price_input(client: Client, message: Message, session:
         )
         return
 
-    data = session["data"]
+    data = dict(session["data"])
     product_id = ObjectId(data["product_id"])
     product = await catalog.get_product_by_id(product_id)
     if product is None or product.get("deleted"):
@@ -635,36 +633,166 @@ async def handle_add_plan_price_input(client: Client, message: Message, session:
         )
         return
 
-    plan = await catalog.create_plan(
-        product_id=product_id,
-        name=data["name"],
-        duration_days=data["duration_days"],
-        is_lifetime=data["is_lifetime"],
-        price=int(raw),
-        created_by=message.from_user.id,
+    data["price"] = int(raw)
+    await update_session(
+        message.from_user.id,
+        flow="add_plan_backup_choice",
+        step="awaiting_backup_choice",
+        data=data,
     )
-    await clear_session(message.from_user.id)
     await edit_session_menu(
         client,
         session,
-        caption_or_text=f"<b>ᴘʟᴀɴ ᴄʀᴇᴀᴛᴇᴅ: {safe_text(plan['name'])}</b>",
+        caption_or_text=(
+            "<b>ᴀᴅᴅ ᴘʟᴀɴ — ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss</b>\n\n"
+            f"<b>ᴘʟᴀɴ:</b> {safe_text(data['name'])}\n"
+            f"<b>ᴘʀɪᴄᴇ:</b> ₹{int(raw)}\n\n"
+            "<blockquote>ᴅᴏᴇs ᴛʜɪs ᴘʟᴀɴ ɪɴᴄʟᴜᴅᴇ ᴀ ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ?</blockquote>"
+        ),
         keyboard=InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("ᴀᴅᴅ ᴀɴᴏᴛʜᴇʀ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")],
-                [InlineKeyboardButton("ғɪɴɪsʜ", callback_data=f"settings:premium:plans:{product['code']}")],
+                [
+                    InlineKeyboardButton("ʏᴇs · ᴀᴅᴅ ʙᴀᴄᴋᴜᴘ", callback_data="settings:premium:addplanbackup:yes"),
+                    InlineKeyboardButton("ɴᴏ · ᴍᴀɪɴ ᴏɴʟʏ", callback_data="settings:premium:addplanbackup:no"),
+                ],
+                [InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")],
             ]
         ),
         fallback_user_id=message.from_user.id,
     )
 
 
+async def _create_plan_from_backup_choice(callback_query: CallbackQuery, *, with_backup: bool) -> None:
+    """Finalize Add Plan after the per-plan backup YES/NO choice."""
+    message = callback_query.message
+    if message is None:
+        await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
+        return
+
+    session = await get_session(callback_query.from_user.id)
+    if (
+        session is None
+        or session.get("flow") != "add_plan_backup_choice"
+        or session.get("step") != "awaiting_backup_choice"
+    ):
+        await safe_answer_callback(callback_query, "ᴛʜɪs ᴀᴅᴅ-ᴘʟᴀɴ sᴇssɪᴏɴ ʜᴀs ᴇxᴘɪʀᴇᴅ.", show_alert=True)
+        return
+
+    data = session.get("data") or {}
+    try:
+        product_id = ObjectId(data["product_id"])
+        price = int(data["price"])
+    except (KeyError, TypeError, ValueError):
+        await clear_session(callback_query.from_user.id)
+        await safe_answer_callback(callback_query, "ɪɴᴠᴀʟɪᴅ ᴘʟᴀɴ sᴇssɪᴏɴ. ᴛʀʏ ᴀɢᴀɪɴ.", show_alert=True)
+        return
+
+    product = await catalog.get_product_by_id(product_id)
+    if product is None or product.get("deleted"):
+        await clear_session(callback_query.from_user.id)
+        await safe_answer_callback(callback_query, "ᴘʀᴏᴅᴜᴄᴛ ɴᴏ ʟᴏɴɢᴇʀ ᴇxɪsᴛs.", show_alert=True)
+        return
+
+    plan = await catalog.create_plan(
+        product_id=product_id,
+        name=data["name"],
+        duration_days=data["duration_days"],
+        is_lifetime=data["is_lifetime"],
+        price=price,
+        created_by=callback_query.from_user.id,
+    )
+
+    if with_backup:
+        # The plan is created main-only first.  Backup becomes enabled only
+        # after a channel ID passes Telegram/admin-permission validation.
+        await start_session(
+            callback_query.from_user.id,
+            flow="set_plan_backup_channel_id",
+            step="awaiting_channel_id",
+            data={"plan_id": str(plan["_id"])},
+            menu_chat_id=message.chat.id,
+            menu_message_id=message.id,
+            return_view=f"plan:{plan['code']}",
+        )
+        await safe_answer_callback(callback_query)
+        await edit_menu_message(
+            message,
+            caption_or_text=(
+                f"<b>ᴘʟᴀɴ ᴄʀᴇᴀᴛᴇᴅ: {safe_text(plan['name'])}</b>\n\n"
+                "<b>ɴᴏᴡ sᴇɴᴅ ᴛʜᴇ ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ ɪᴅ.</b>\n"
+                "<blockquote>ᴇxᴀᴍᴘʟᴇ: <code>-1001234567890</code>\n"
+                "ᴛʜᴇ ʙᴏᴛ ᴍᴜsᴛ ʙᴇ ᴀɴ ᴀᴅᴍɪɴ ᴡɪᴛʜ ɪɴᴠɪᴛᴇ + ʀᴇsᴛʀɪᴄᴛ ᴘᴇʀᴍɪssɪᴏɴs.</blockquote>"
+            ),
+            keyboard=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")]]
+            ),
+        )
+        return
+
+    await clear_session(callback_query.from_user.id)
+    await safe_answer_callback(callback_query, "ᴘʟᴀɴ ᴄʀᴇᴀᴛᴇᴅ.")
+    await edit_menu_message(
+        message,
+        caption_or_text=(
+            f"<b>ᴘʟᴀɴ ᴄʀᴇᴀᴛᴇᴅ: {safe_text(plan['name'])}</b>\n\n"
+            "<b>ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss:</b> ᴏғғ"
+        ),
+        keyboard=InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("ᴏᴘᴇɴ ᴘʟᴀɴ", callback_data=f"settings:premium:plan:{plan['code']}")],
+                [InlineKeyboardButton("ᴀᴅᴅ ᴀɴᴏᴛʜᴇʀ ᴘʟᴀɴ", callback_data=f"settings:premium:add_plan:{product['code']}")],
+                [InlineKeyboardButton("ғɪɴɪsʜ", callback_data=f"settings:premium:plans:{product['code']}")],
+            ]
+        ),
+    )
+
+
+async def handle_add_plan_backup_choice_text(client: Client, message: Message, session: dict) -> None:
+    """Keep the Add Plan session alive if staff types instead of tapping YES/NO."""
+    await delete_user_input(message)
+    data = session.get("data") or {}
+    await edit_session_menu(
+        client,
+        session,
+        caption_or_text=(
+            "<b>ᴀᴅᴅ ᴘʟᴀɴ — ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss</b>\n\n"
+            f"<b>ᴘʟᴀɴ:</b> {safe_text(str(data.get('name') or 'ᴘʟᴀɴ'))}\n"
+            f"<b>ᴘʀɪᴄᴇ:</b> ₹{safe_text(str(data.get('price') or '-'))}\n\n"
+            "<b>ᴜsᴇ ᴛʜᴇ ʏᴇs / ɴᴏ ʙᴜᴛᴛᴏɴ ʙᴇʟᴏᴡ.</b>"
+        ),
+        keyboard=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("ʏᴇs · ᴀᴅᴅ ʙᴀᴄᴋᴜᴘ", callback_data="settings:premium:addplanbackup:yes"),
+                    InlineKeyboardButton("ɴᴏ · ᴍᴀɪɴ ᴏɴʟʏ", callback_data="settings:premium:addplanbackup:no"),
+                ],
+                [InlineKeyboardButton("ᴄᴀɴᴄᴇʟ", callback_data="settings:flow:cancel")],
+            ]
+        ),
+        fallback_user_id=message.from_user.id,
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^settings:premium:addplanbackup:(yes|no)$"))
+async def settings_premium_add_plan_backup_choice_callback(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await _create_plan_from_backup_choice(
+        callback_query,
+        with_backup=callback_query.matches[0].group(1) == "yes",
+    )
+
+
 def build_plan_detail_keyboard(plan: dict, product_code: str) -> InlineKeyboardMarkup:
     toggle_label = "ᴅɪsᴀʙʟᴇ" if plan["enabled"] else "ᴇɴᴀʙʟᴇ"
+    backup_on = bool(plan.get("backup_enabled") and (plan.get("backup_channel") or {}).get("channel_id"))
+    backup_label = "ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss · ᴏɴ" if backup_on else "ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss · ᴏғғ"
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("ᴇᴅɪᴛ ɴᴀᴍᴇ", callback_data=f"settings:premium:editplanname:{plan['code']}")],
             [InlineKeyboardButton("ᴇᴅɪᴛ ᴅᴜʀᴀᴛɪᴏɴ", callback_data=f"settings:premium:editplanduration:{plan['code']}")],
             [InlineKeyboardButton("ᴇᴅɪᴛ ʀᴀᴛᴇ", callback_data=f"settings:premium:editplanrate:{plan['code']}")],
+            [InlineKeyboardButton(backup_label, callback_data=f"settings:planbackup:{plan['code']}")],
             [InlineKeyboardButton(toggle_label, callback_data=f"settings:premium:toggleplan:{plan['code']}")],
             [InlineKeyboardButton("ʀᴇᴍᴏᴠᴇ", callback_data=f"settings:premium:removeplan:{plan['code']}")],
             [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data=f"settings:premium:plans:{product_code}")],
@@ -675,11 +803,16 @@ def build_plan_detail_keyboard(plan: dict, product_code: str) -> InlineKeyboardM
 def build_plan_detail_text(plan: dict) -> str:
     duration = "ʟɪғᴇᴛɪᴍᴇ" if plan["is_lifetime"] else f"{plan['duration_days']} ᴅᴀʏs"
     status = "ᴇɴᴀʙʟᴇᴅ" if plan["enabled"] else "ᴅɪsᴀʙʟᴇᴅ"
+    backup = plan.get("backup_channel") or {}
+    backup_on = bool(plan.get("backup_enabled") and backup.get("channel_id"))
+    backup_title = safe_text(backup.get("channel_title") or "ɴᴏᴛ sᴇᴛ")
     return (
         f"<b>{safe_text(plan['name'])}</b>\n\n"
         f"<b>ᴅᴜʀᴀᴛɪᴏɴ: {duration}</b>\n"
         f"<b>ᴘʀɪᴄᴇ: ₹{plan['price']}</b>\n"
-        f"<b>sᴛᴀᴛᴜs: {status}</b>"
+        f"<b>sᴛᴀᴛᴜs: {status}</b>\n"
+        f"<b>ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss:</b> {'ᴏɴ' if backup_on else 'ᴏғғ'}\n"
+        f"<b>ʙᴀᴄᴋᴜᴘ ᴄʜᴀɴɴᴇʟ:</b> {backup_title}"
     )
 
 

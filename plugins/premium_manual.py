@@ -473,11 +473,8 @@ async def _execute_addpremium(client: Client, message: Message, staff_id: int, d
     channel_status = "ɴᴏ ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴇᴅ ғᴏʀ ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ."
     channel_specs = []
     main_channel = await _catalog.get_product_access_channel(product_id)
-    backup_channel = await _catalog.get_product_backup_channel(product_id)
     if main_channel:
         channel_specs.append(("main", main_channel))
-    if backup_channel and (not main_channel or backup_channel.get("channel_id") != main_channel.get("channel_id")):
-        channel_specs.append(("backup", backup_channel))
 
     if channel_specs:
         try:
@@ -495,11 +492,7 @@ async def _execute_addpremium(client: Client, message: Message, staff_id: int, d
                     channel_role=channel_role,
                 )
                 delivered_count += int(bool(delivered))
-            channel_status = (
-                "ᴍᴀɪɴ + ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss ᴘʀᴏᴄᴇssᴇᴅ."
-                if len(channel_specs) > 1
-                else "ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ᴘʀᴏᴄᴇssᴇᴅ."
-            )
+            channel_status = "ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ᴘʀᴏᴄᴇssᴇᴅ."
             if delivered_count == 0:
                 channel_status += " ᴅᴇʟɪᴠᴇʀʏ ɪs ǫᴜᴇᴜᴇᴅ/ᴀʟʀᴇᴀᴅʏ ᴀᴄᴛɪᴠᴇ."
         except Exception:  # noqa: BLE001
@@ -844,26 +837,20 @@ async def _execute_removepremium(client: Client, message: Message, staff_id: int
         return
 
     channel_status = "ɴᴏ ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴇᴅ ғᴏʀ ᴛʜɪs ᴘʀᴏᴅᴜᴄᴛ."
-    channel_specs = []
-    main_channel = await _catalog.get_product_access_channel(product_id)
-    backup_channel = await _catalog.get_product_backup_channel(product_id)
-    if main_channel:
-        channel_specs.append(main_channel)
-    if backup_channel and (not main_channel or backup_channel.get("channel_id") != main_channel.get("channel_id")):
-        channel_specs.append(backup_channel)
+    # Revoke every channel-access record belonging to this membership.  This
+    # covers product main access plus any historical/plan-level backup access
+    # without depending on the catalog's current configuration.
+    channel_records = await _ca.list_access_by_membership(membership["_id"])
 
-    if channel_specs:
+    if channel_records:
         try:
             revoked_count = 0
             already_count = 0
-            for channel_data in channel_specs:
-                record = await _ca.get_access_by_membership_and_channel(
-                    membership["_id"], channel_data["channel_id"]
-                )
-                if record is not None and record.get("status") != "revoked":
+            for record in channel_records:
+                if record.get("status") != "revoked":
                     await revoke_channel_access_record(client, record)
                     revoked_count += 1
-                elif record is not None:
+                else:
                     already_count += 1
             if revoked_count:
                 channel_status = f"{revoked_count} ᴄʜᴀɴɴᴇʟ ᴀᴄᴄᴇss ʀᴇᴄᴏʀᴅ(s) ʀᴇᴠᴏᴋᴇᴅ."
@@ -992,6 +979,7 @@ async def _build_list_page(page: int) -> tuple[str, InlineKeyboardMarkup]:
         user_id = int(record.get("user_id") or 0)
         profile = await _users.get_user(user_id) if user_id else None
         product = await _catalog.get_product_by_id(record["product_id"])
+        plan = await _catalog.get_plan_by_id(record["plan_id"]) if record.get("plan_id") else None
 
         name = _display_name(profile)
         username = _display_username(profile)
@@ -1002,6 +990,12 @@ async def _build_list_page(page: int) -> tuple[str, InlineKeyboardMarkup]:
         expiry = "ʟɪғᴇᴛɪᴍᴇ" if record.get("is_lifetime") else format_ist(record.get("expires_at"))
         source = _membership_source(record)
         updated = format_ist(record.get("updated_at"))
+        backup_enabled = bool(
+            plan
+            and plan.get("backup_enabled")
+            and (plan.get("backup_channel") or {}).get("channel_id")
+        )
+        backup_text = "ᴏɴ" if backup_enabled else "ᴏғғ"
 
         details = "\n".join(
             [
@@ -1010,6 +1004,7 @@ async def _build_list_page(page: int) -> tuple[str, InlineKeyboardMarkup]:
                 f"<b>ᴜsᴇʀ ɪᴅ:</b> <code>{user_id}</code>",
                 f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(product_name)}",
                 f"<b>ᴘʟᴀɴ:</b> {safe_text(plan_name)}",
+                f"<b>ʙᴀᴄᴋᴜᴘ:</b> {backup_text}",
                 f"<b>ᴛʏᴘᴇ:</b> {membership_type}",
                 f"<b>sᴛᴀʀᴛᴇᴅ:</b> {safe_text(started)}",
                 f"<b>ᴇxᴘɪʀᴇs:</b> {safe_text(expiry)}",

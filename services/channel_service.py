@@ -707,20 +707,25 @@ async def _maybe_merge_product_channel_messages(
         if product is None or product.get("deleted"):
             return
 
-        main = product.get("access_channel") or {}
-        backup = product.get("backup_channel") or {}
-        main_id = main.get("channel_id")
-        backup_id = backup.get("channel_id")
-        if not main_id or not backup_id or int(main_id) == int(backup_id):
+        # Merge only access records belonging to the CURRENT paid order.
+        # This is essential now that backup is plan-level: an older premium
+        # plan may have had backup while a newer/main-only plan does not.
+        cycle_order_id = membership.get("last_order_id")
+        if not cycle_order_id or str(cycle_order_id).startswith("manual:"):
             return
 
-        main_record = await ca.get_access_by_membership_and_channel(
-            membership["_id"], int(main_id)
+        main_record = await ca.get_access_by_membership_role_and_order(
+            membership["_id"], "main", cycle_order_id
         )
-        backup_record = await ca.get_access_by_membership_and_channel(
-            membership["_id"], int(backup_id)
+        backup_record = await ca.get_access_by_membership_role_and_order(
+            membership["_id"], "backup", cycle_order_id
         )
         if not main_record or not backup_record:
+            return
+
+        main_id = main_record.get("channel_id")
+        backup_id = backup_record.get("channel_id")
+        if not main_id or not backup_id or int(main_id) == int(backup_id):
             return
 
         ready_statuses = {"waiting_join_request", "join_requested", "approved"}
@@ -734,10 +739,8 @@ async def _maybe_merge_product_channel_messages(
             ):
                 return
 
-        # Use the main record/order as the canonical purchase snapshot. Both
-        # records belong to the same membership and normally the same order.
+        # Use the current order as the canonical purchase snapshot.
         order_doc = None
-        cycle_order_id = main_record.get("cycle_order_id") or backup_record.get("cycle_order_id")
         if cycle_order_id:
             try:
                 order_doc = await _orders_db.get_order_by_order_id(cycle_order_id)
@@ -773,8 +776,9 @@ async def _maybe_merge_product_channel_messages(
         activated_text = format_ist(activated_at)
         product_name = main_record.get("product_name") or product.get("name") or "Premium"
         plan_name = main_record.get("plan_name") or backup_record.get("plan_name") or "Premium"
-        main_title = main_record.get("channel_title") or main.get("channel_title") or str(main_id)
-        backup_title = backup_record.get("channel_title") or backup.get("channel_title") or str(backup_id)
+        main_cfg = product.get("access_channel") or {}
+        main_title = main_record.get("channel_title") or main_cfg.get("channel_title") or str(main_id)
+        backup_title = backup_record.get("channel_title") or str(backup_id)
 
         details = "\n".join(
             [

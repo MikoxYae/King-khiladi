@@ -47,6 +47,7 @@ from plugins import (
     settings_channel,
     settings_demo,
     settings_payment,
+    settings_plan_backup,
     settings_premium,
     settings_product_content,
     settings_support,
@@ -105,11 +106,12 @@ _FLOW_HANDLERS = {
     "add_plan_name": settings_premium.handle_add_plan_name_input,
     "add_plan_duration": settings_premium.handle_add_plan_duration_input,
     "add_plan_rate": settings_premium.handle_add_plan_price_input,
+    "add_plan_backup_choice": settings_premium.handle_add_plan_backup_choice_text,
     "edit_plan_name": settings_premium.handle_edit_plan_name_input,
     "edit_plan_duration": settings_premium.handle_edit_plan_duration_input,
     "edit_plan_rate": settings_premium.handle_edit_plan_rate_input,
+    "set_plan_backup_channel_id": settings_plan_backup.handle_set_plan_backup_channel_id_input,
     "set_channel_id": settings_channel.handle_set_channel_id_input,
-    "set_backup_channel_id": settings_channel.handle_set_backup_channel_id_input,
     "set_demo_text": settings_demo.handle_set_demo_text_input,
     "set_demo_url": settings_demo.handle_set_demo_url_input,
     "edit_demo_label": settings_demo.handle_edit_demo_label_input,
@@ -274,8 +276,11 @@ async def _render_return_view(
                 text, keyboard = await settings_premium.build_products_list()
                 await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
             else:
-                text, keyboard = await settings_channel.build_backup_channel_screen(product)
-                await edit_menu_message(message_to_edit, caption_or_text=text, keyboard=keyboard)
+                await edit_menu_message(
+                    message_to_edit,
+                    caption_or_text=settings_premium.build_product_detail_text(product),
+                    keyboard=settings_premium.build_product_detail_keyboard(product),
+                )
 
         elif return_view.startswith("product_demo:"):
             code = return_view[len("product_demo:"):]

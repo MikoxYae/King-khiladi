@@ -121,6 +121,15 @@ async def create_order(*, user_id: int, product: dict[str, Any], plan: dict[str,
             "plan_name": plan["name"],
             "duration_days": plan["duration_days"],
             "is_lifetime": plan["is_lifetime"],
+            # Per-plan backup entitlement is snapshotted at checkout so a
+            # later catalog edit cannot retroactively change what this order
+            # purchased.  The live product main channel is still resolved at
+            # fulfillment time so main-channel replacement remains useful.
+            "backup_enabled": bool(
+                plan.get("backup_enabled")
+                and (plan.get("backup_channel") or {}).get("channel_id")
+            ),
+            "backup_channel": dict(plan.get("backup_channel") or {}) or None,
             "amount": amount,
             "currency": "INR",
             "status": "pending",

@@ -24,7 +24,11 @@ def plan_button_label(plan: dict[str, Any]) -> str:
     else:
         days = int(plan.get("duration_days") or 0)
         duration = f"{days} ᴅᴀʏ" if days == 1 else f"{days} ᴅᴀʏs"
-    return f"{name} - ₹{price} ({duration})"
+    backup = " + ʙᴀᴄᴋᴜᴘ" if (
+        plan.get("backup_enabled")
+        and (plan.get("backup_channel") or {}).get("channel_id")
+    ) else ""
+    return f"{name} - ₹{price} ({duration}){backup}"
 
 
 def _detail_blocks(text: str) -> list[str]:

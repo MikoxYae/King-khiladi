@@ -221,7 +221,13 @@ async def settings_channel_view_callback(client: Client, callback_query: Callbac
 
 @Client.on_callback_query(filters.regex(r"^settings:backup_channel:([0-9a-f]{6})$"))
 async def settings_backup_channel_view_callback(client: Client, callback_query: CallbackQuery) -> None:
-    await _view_channel(client, callback_query, kind="backup")
+    if not await require_staff_callback(callback_query):
+        return
+    await safe_answer_callback(
+        callback_query,
+        "ʙᴀᴄᴋᴜᴘ ɪs ɴᴏᴡ ᴘʟᴀɴ-ʟᴇᴠᴇʟ. ᴏᴘᴇɴ ᴘʀᴇᴍɪᴜᴍ → ᴘʀᴏᴅᴜᴄᴛ → ᴘʟᴀɴ.",
+        show_alert=True,
+    )
 
 
 async def _view_channel(client: Client, callback_query: CallbackQuery, *, kind: str) -> None:
@@ -257,7 +263,13 @@ async def settings_channel_set_callback(client: Client, callback_query: Callback
 
 @Client.on_callback_query(filters.regex(r"^settings:backup_channel:set:([0-9a-f]{6})$"))
 async def settings_backup_channel_set_callback(client: Client, callback_query: CallbackQuery) -> None:
-    await _start_set_channel(client, callback_query, kind="backup")
+    if not await require_staff_callback(callback_query):
+        return
+    await safe_answer_callback(
+        callback_query,
+        "ʙᴀᴄᴋᴜᴘ ɪs ɴᴏᴡ ᴘʟᴀɴ-ʟᴇᴠᴇʟ. ᴏᴘᴇɴ ᴛʜᴇ ᴘʟᴀɴ ᴀɴᴅ sᴇᴛ ɪᴛ ᴛʜᴇʀᴇ.",
+        show_alert=True,
+    )
 
 
 async def _start_set_channel(client: Client, callback_query: CallbackQuery, *, kind: str) -> None:
@@ -318,7 +330,13 @@ async def settings_channel_test_callback(client: Client, callback_query: Callbac
 
 @Client.on_callback_query(filters.regex(r"^settings:backup_channel:test:([0-9a-f]{6})$"))
 async def settings_backup_channel_test_callback(client: Client, callback_query: CallbackQuery) -> None:
-    await _test_channel(client, callback_query, kind="backup")
+    if not await require_staff_callback(callback_query):
+        return
+    await safe_answer_callback(
+        callback_query,
+        "ᴛʜɪs ᴏʟᴅ ᴘʀᴏᴅᴜᴄᴛ-ʟᴇᴠᴇʟ ʙᴀᴄᴋᴜᴘ ᴍᴇɴᴜ ɪs ʀᴇᴛɪʀᴇᴅ.",
+        show_alert=True,
+    )
 
 
 async def _test_channel(client: Client, callback_query: CallbackQuery, *, kind: str) -> None:
@@ -390,7 +408,13 @@ async def settings_channel_remove_callback(client: Client, callback_query: Callb
 
 @Client.on_callback_query(filters.regex(r"^settings:backup_channel:remove:([0-9a-f]{6})$"))
 async def settings_backup_channel_remove_callback(client: Client, callback_query: CallbackQuery) -> None:
-    await _remove_channel(client, callback_query, kind="backup")
+    if not await require_staff_callback(callback_query):
+        return
+    await safe_answer_callback(
+        callback_query,
+        "ᴛʜɪs ᴏʟᴅ ᴘʀᴏᴅᴜᴄᴛ-ʟᴇᴠᴇʟ ʙᴀᴄᴋᴜᴘ ᴍᴇɴᴜ ɪs ʀᴇᴛɪʀᴇᴅ.",
+        show_alert=True,
+    )
 
 
 async def _remove_channel(client: Client, callback_query: CallbackQuery, *, kind: str) -> None:

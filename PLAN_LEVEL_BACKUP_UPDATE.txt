@@ -1,0 +1,21 @@
+PLAN-LEVEL BACKUP UPDATE
+========================
+
+1. Product-level Backup Channel UI is retired.
+2. Main/Access Channel remains product-level.
+3. Backup entitlement is configured inside each individual plan.
+4. Add Plan flow now asks whether the plan includes backup access.
+5. If YES, staff sends a numeric backup channel ID; it is validated before save.
+6. Existing plans can add/replace/remove backup from Plan -> Backup Access.
+7. Buyer plan buttons clearly show "+ Backup" only for eligible plans.
+8. UPI order snapshots backup entitlement at checkout.
+9. Payment fulfillment sends:
+   - main-only plan -> Main Channel only
+   - backup plan -> Main Channel + that plan's Backup Channel
+10. Multiple products/plans stay isolated by product_id/plan_id.
+11. /listpremium also shows whether the current plan has backup enabled.
+12. Removing backup from a plan affects future purchases; already-issued paid
+    access records are not destroyed early.
+
+Legacy product.backup_channel data may remain in MongoDB for compatibility,
+but it is no longer used as a buyer entitlement source.

@@ -411,6 +411,7 @@ def _build_qr_caption(order: dict) -> str:
         f"<b>ᴏʀᴅᴇʀ ɪᴅ:</b> {safe_text(order['order_id'])}",
         f"<b>ᴘʀᴏᴅᴜᴄᴛ:</b> {safe_text(order['product_name'])}",
         f"<b>ᴘʟᴀɴ:</b> {safe_text(order['plan_name'])}",
+        f"<b>ʙᴀᴄᴋᴜᴘ ᴀᴄᴄᴇss:</b> {'ɪɴᴄʟᴜᴅᴇᴅ' if order.get('backup_enabled') else 'ɴᴏᴛ ɪɴᴄʟᴜᴅᴇᴅ'}",
         duration_line,
         f"<b>ᴀᴍᴏᴜɴᴛ:</b> ₹{order['amount']}",
     ])

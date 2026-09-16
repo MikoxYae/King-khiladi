@@ -100,6 +100,8 @@ def _plan_from_order_snapshot(order: dict[str, Any]) -> dict[str, Any]:
         "duration_days": order["duration_days"],
         "is_lifetime": order["is_lifetime"],
         "price": order["amount"],
+        "backup_enabled": bool(order.get("backup_enabled")),
+        "backup_channel": order.get("backup_channel"),
     }
 
 
@@ -173,13 +175,11 @@ async def fulfill_paid_order(client: Any, order: dict[str, Any]) -> FulfillmentR
 
 
 async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> tuple[bool, bool]:
-    """Deliver every currently configured premium channel for the product.
+    """Deliver the product main channel plus this order's plan backup.
 
-    A product can have a main ``access_channel`` and an optional
-    ``backup_channel``.  New paid users receive both entitlements immediately.
-    The channel service merges the two final buttons into one access card once
-    both links are ready; if one delivery fails, the working channel remains
-    available and the background sweep retries the other independently.
+    Backup entitlement is PLAN-level and is read from the immutable order
+    snapshot.  This guarantees a main-only plan never inherits another plan's
+    backup channel merely because both belong to the same product.
     """
     from bson import ObjectId as _ObjectId
 
@@ -198,12 +198,12 @@ async def _try_deliver_channel_access(client: Any, order: dict[str, Any]) -> tup
 
     channel_specs: list[tuple[str, dict[str, Any]]] = []
     main_channel = product_doc.get("access_channel") or {}
-    backup_channel = product_doc.get("backup_channel") or {}
+    backup_channel = order.get("backup_channel") or {}
 
     if main_channel.get("channel_id"):
         channel_specs.append(("main", main_channel))
 
-    if backup_channel.get("channel_id"):
+    if order.get("backup_enabled") and backup_channel.get("channel_id"):
         # Defensive duplicate guard for old/manual DB edits. Settings prevents
         # this at save time, but fulfillment must never send the same channel
         # twice if Mongo was edited outside the bot.

@@ -256,6 +256,10 @@ async def create_plan(
         "is_lifetime": is_lifetime,
         "price": price,
         "currency": "INR",
+        # Backup protection is a PLAN-level entitlement.  Two plans under the
+        # same product may therefore have different backup behaviour.
+        "backup_enabled": False,
+        "backup_channel": None,
         "enabled": True,
         "deleted": False,
         "sort_order": sort_order,
@@ -327,6 +331,44 @@ async def update_plan(plan_id: ObjectId, fields: dict[str, Any], *, updated_by: 
 
 async def soft_delete_plan(plan_id: ObjectId, *, updated_by: int) -> None:
     await update_plan(plan_id, {"enabled": False, "deleted": True}, updated_by=updated_by)
+
+
+async def set_plan_backup_channel(
+    plan_id: ObjectId,
+    channel_data: dict[str, Any],
+    *,
+    updated_by: int,
+) -> None:
+    """Enable backup access for one plan and save its backup channel.
+
+    Backup configuration intentionally lives on ``plans`` rather than
+    ``products`` so sibling plans can offer different entitlements.
+    """
+    plan = await get_plan_by_id(plan_id)
+    if plan is None or plan.get("deleted"):
+        raise RuntimeError("Plan not found.")
+    await update_plan(
+        plan_id,
+        {"backup_enabled": True, "backup_channel": channel_data},
+        updated_by=updated_by,
+    )
+
+
+async def remove_plan_backup_channel(plan_id: ObjectId, *, updated_by: int) -> None:
+    """Disable future backup entitlement for one plan.
+
+    Existing channel-access records are not revoked here.  A buyer who
+    already received paid backup access keeps it until the membership/access
+    lifecycle expires or staff removes the membership.
+    """
+    plan = await get_plan_by_id(plan_id)
+    if plan is None or plan.get("deleted"):
+        raise RuntimeError("Plan not found.")
+    await update_plan(
+        plan_id,
+        {"backup_enabled": False, "backup_channel": None},
+        updated_by=updated_by,
+    )
 
 
 # -------------------------------------------------------- product channel --
