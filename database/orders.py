@@ -85,7 +85,7 @@ async def get_active_pending_order(
         raise RuntimeError("Failed to check for an existing order.") from error
 
 
-async def create_order(*, user_id: int, product: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+async def create_order(*, user_id: int, product: dict[str, Any], plan: dict[str, Any], payment_mode: str = "automatic") -> dict[str, Any]:
     """Create a new pending order.
 
     The amount always comes from the server-side plan document loaded fresh
@@ -133,6 +133,7 @@ async def create_order(*, user_id: int, product: dict[str, Any], plan: dict[str,
             "amount": amount,
             "currency": "INR",
             "status": "pending",
+            "payment_mode": payment_mode,
             "provider_status": None,
             # payment_reference is intentionally omitted (not set to None) --
             # the unique index on this field is sparse, which only excludes

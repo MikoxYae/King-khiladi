@@ -19,6 +19,7 @@ def get_payment_keyboard(*, payments_enabled: bool) -> InlineKeyboardMarkup:
     toggle_label = "ᴅɪsᴀʙʟᴇ ᴘᴀʏᴍᴇɴᴛs" if payments_enabled else "ᴇɴᴀʙʟᴇ ᴘᴀʏᴍᴇɴᴛs"
     return InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton("ᴘᴀʏᴍᴇɴᴛ ᴍᴏᴅᴇ", callback_data="settings:payment:mode")],
             [InlineKeyboardButton("sᴇᴛ ᴜᴘɪ ɪᴅ", callback_data="settings:payment:set_upi")],
             [InlineKeyboardButton("sᴇᴛ ᴘᴀʏᴇᴇ ɴᴀᴍᴇ", callback_data="settings:payment:set_payee")],
             [InlineKeyboardButton("sᴇᴛ ᴀᴘɪ ᴋᴇʏ", callback_data="settings:payment:set_key")],
@@ -40,13 +41,14 @@ async def build_payment_caption() -> tuple[str, bool]:
         f"<b>ᴜᴘɪ ɪᴅ: {safe_text(mask_upi_id(current_settings.get('upi_id')))}</b>",
         f"<b>ᴘᴀʏᴇᴇ ɴᴀᴍᴇ: {safe_text(current_settings.get('payee_name') or 'ɴᴏᴛ sᴇᴛ')}</b>",
         f"<b>ᴀᴘɪ ᴋᴇʏ: {safe_text(mask_secret(current_settings.get('payment_api_key')))}</b>",
-        "<b>ɢᴀᴛᴇᴡᴀʏ: VC Gateway</b>",
+        f"<b>ᴍᴏᴅᴇ: {safe_text(current_settings.get('payment_mode', 'automatic').upper())}</b>",
+        "<b>ɢᴀᴛᴇᴡᴀʏ: VC Gateway (automatic only)</b>",
         "<b>ᴀᴘɪ ᴍᴇᴛʜᴏᴅ: GET</b>",
         f"<b>sᴛᴀᴛᴜs: {'ᴇɴᴀʙʟᴇᴅ' if payments_enabled else 'ᴅɪsᴀʙʟᴇᴅ'}</b>",
     ]
     if not configured:
         lines.append("")
-        lines.append("<b>sᴇᴛ ᴜᴘɪ ɪᴅ ᴀɴᴅ VC Gateway ᴀᴘɪ ᴋᴇʏ ʙᴇғᴏʀᴇ ᴇɴᴀʙʟɪɴɢ ᴘᴀʏᴍᴇɴᴛs.</b>")
+        lines.append("<b>sᴇᴛ ᴜᴘɪ ɪᴅ (ᴀɴᴅ ᴀᴘɪ ᴋᴇʏ ғᴏʀ ᴀᴜᴛᴏᴍᴀᴛɪᴄ ᴍᴏᴅᴇ).</b>")
     return "\n".join(lines), payments_enabled
 
 
@@ -136,7 +138,7 @@ async def settings_payment_toggle_callback(client: Client, callback_query: Callb
     if not payments_enabled:
         if not is_payment_configured(current_settings):
             await safe_answer_callback(
-                callback_query, "sᴇᴛ ᴜᴘɪ ɪᴅ ᴀɴᴅ VC Gateway ᴀᴘɪ ᴋᴇʏ ғɪʀsᴛ.", show_alert=True
+                callback_query, "sᴇᴛ ᴜᴘɪ ɪᴅ (ᴀɴᴅ ᴀᴘɪ ᴋᴇʏ ɪɴ ᴀᴜᴛᴏᴍᴀᴛɪᴄ ᴍᴏᴅᴇ).", show_alert=True
             )
             return
         if await count_enabled_products() == 0 or await count_enabled_plans() == 0:
@@ -237,3 +239,30 @@ async def handle_set_api_key_input(client: Client, message: Message, session: di
         keyboard=get_payment_keyboard(payments_enabled=payments_enabled),
         fallback_user_id=message.from_user.id,
     )
+
+
+@Client.on_callback_query(filters.regex("^settings:payment:mode$"))
+async def payment_mode_menu(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    await safe_answer_callback(callback_query)
+    await edit_menu_message(callback_query.message, caption_or_text="<b>ᴄʜᴏᴏsᴇ ᴘᴀʏᴍᴇɴᴛ ᴍᴏᴅᴇ</b>\n\n<blockquote>ᴍᴀɴᴜᴀʟ: ᴏᴡɴᴇʀ ᴀᴘᴘʀᴏᴠᴀʟ ʀᴇǫᴜɪʀᴇᴅ. ɴᴏ ᴀᴘɪ ᴋᴇʏ.</blockquote>", keyboard=InlineKeyboardMarkup([
+        [InlineKeyboardButton("ᴀᴜᴛᴏᴍᴀᴛɪᴄ", callback_data="settings:payment:choose:automatic")],
+        [InlineKeyboardButton("ᴍᴀɴᴜᴀʟ", callback_data="settings:payment:choose:manual")],
+        [InlineKeyboardButton("ʙᴀᴄᴋ", callback_data="settings:payment")],
+    ]))
+
+
+@Client.on_callback_query(filters.regex("^settings:payment:choose:(automatic|manual)$"))
+async def payment_mode_choose(client: Client, callback_query: CallbackQuery) -> None:
+    if not await require_staff_callback(callback_query):
+        return
+    mode = callback_query.matches[0].group(1)
+    current = await get_settings()
+    if current.get("payments_enabled"):
+        await safe_answer_callback(callback_query, "ᴅɪsᴀʙʟᴇ ᴘᴀʏᴍᴇɴᴛs ʙᴇғᴏʀᴇ sᴡɪᴛᴄʜɪɴɢ ᴍᴏᴅᴇ.", show_alert=True)
+        return
+    await update_settings({"payment_mode": mode}, updated_by=callback_query.from_user.id)
+    await safe_answer_callback(callback_query)
+    caption, enabled = await build_payment_caption()
+    await edit_menu_message(callback_query.message, caption_or_text=caption, keyboard=get_payment_keyboard(payments_enabled=enabled))

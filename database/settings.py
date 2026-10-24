@@ -23,6 +23,7 @@ _DEFAULTS: dict[str, Any] = {
     "payee_name": "Payee",
     "payment_api_key": None,
     "payments_enabled": False,
+    "payment_mode": "automatic",
     "buy_poster_file_id": None,
     "buy_poster_file_unique_id": None,
     "updated_by": None,
@@ -80,7 +81,7 @@ async def clear_support(*, updated_by: int) -> None:
 
 def is_payment_configured(settings_doc: dict[str, Any]) -> bool:
     """True once the VC Gateway API key and receiving UPI ID are set."""
-    return bool(settings_doc.get("upi_id") and settings_doc.get("payment_api_key"))
+    return bool(settings_doc.get("upi_id") and (settings_doc.get("payment_mode", "automatic") == "manual" or settings_doc.get("payment_api_key")))
 
 
 def build_support_url(settings_doc: dict[str, Any]) -> Optional[str]:

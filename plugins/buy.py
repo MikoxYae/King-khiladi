@@ -374,8 +374,10 @@ async def buy_plan_callback(client: Client, callback_query: CallbackQuery) -> No
 
     user_id = callback_query.from_user.id
     order = await orders.get_active_pending_order(user_id, product["_id"], plan["_id"])
+    if order is not None and order.get("payment_mode", "automatic") != current_settings.get("payment_mode", "automatic"):
+        order = None
     if order is None:
-        order = await orders.create_order(user_id=user_id, product=product, plan=plan)
+        order = await orders.create_order(user_id=user_id, product=product, plan=plan, payment_mode=current_settings.get("payment_mode", "automatic"))
 
     support_url = settings.build_support_url(current_settings)
     await _send_payment_qr(
@@ -591,6 +593,10 @@ async def _send_payment_qr(
 ) -> None:
     caption = _build_qr_caption(order)
     keyboard = _build_qr_keyboard(order, support_url=support_url)
+    if order.get("payment_mode") == "manual":
+        from plugins.manual_payment import manual_qr_caption, manual_qr_keyboard
+        caption = manual_qr_caption(order)
+        keyboard = manual_qr_keyboard(order, support_url)
 
     # Always close the QR buffer regardless of whether send_photo succeeds.
     qr_image = make_qr(amount=order["amount"], order_id=order["order_id"], upi_id=upi_id, payee_name=payee_name)
@@ -638,6 +644,10 @@ async def pay_check_callback(client: Client, callback_query: CallbackQuery) -> N
     Support kept only if configured) instead of waiting for the background
     monitor -- the buyer sees the result immediately from the same tap.
     """
+    existing = await orders.get_order_by_lookup_code(callback_query.matches[0].group(1))
+    if existing and existing.get("payment_mode") == "manual":
+        await safe_answer_callback(callback_query, "ᴍᴀɴᴜᴀʟ ᴀᴘᴘʀᴏᴠᴀʟ ʀᴇǫᴜɪʀᴇᴅ.", show_alert=True)
+        return
     if callback_query.message is None:
         await safe_answer_callback(callback_query, MENU_UNAVAILABLE_ALERT_TEXT, show_alert=True)
         return

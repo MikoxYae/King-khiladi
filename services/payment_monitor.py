@@ -120,6 +120,9 @@ class PaymentMonitor:
     async def _run_once(self) -> None:
         current_settings = await settings.get_settings()
         api_key: Optional[str] = current_settings.get("payment_api_key")
+        if current_settings.get("payment_mode", "automatic") == "manual":
+            await self._retry_unfulfilled_orders()
+            return
 
         # Recover recently-expired orders created by older builds.  Those builds
         # stopped provider polling as soon as the short QR timer elapsed, which
@@ -152,8 +155,8 @@ class PaymentMonitor:
         # Only orders explicitly armed by the buyer's Check Payment action are
         # polled before expiry. Fresh QR orders are intentionally not queried
         # against VC Gateway before payment (see database.orders).
-        due_orders = await orders.list_due_pending_orders(limit=200)
-        due_review_orders = await orders.list_due_review_orders(limit=50)
+        due_orders = [o for o in await orders.list_due_pending_orders(limit=200) if o.get("payment_mode", "automatic") == "automatic"]
+        due_review_orders = [o for o in await orders.list_due_review_orders(limit=50) if o.get("payment_mode", "automatic") == "automatic"]
 
         if not due_orders and not due_review_orders:
             return
@@ -261,6 +264,8 @@ class PaymentMonitor:
         """
         expired_orders = await orders.list_expired_pending_orders(limit=200)
         for order in expired_orders:
+            if order.get("payment_mode") == "manual":
+                continue
             try:
                 await self._handle_expiry(order, api_key=api_key)
             except asyncio.CancelledError:
