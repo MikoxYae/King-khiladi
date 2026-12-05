@@ -33,14 +33,14 @@ def get_int_env(name: str, default: int = 0) -> int:
 
 API_ID = get_int_env("API_ID", 32947515)
 API_HASH = os.getenv("API_HASH", "cc73af06049861e86e404ddd1fc6da35").strip()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8857591878:AAGaHm7aIhcBU5HFCzP_lfHlArT_qYgCBrw").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9250171695:AAH0U6uEOVuA3UpFWSkWMtyxH8O43d4PAz4").strip()
 
-OWNER_ID = get_int_env("OWNER_ID", 5722895939)
+OWNER_ID = get_int_env("OWNER_ID", 8823376902)
 
 MONGO_URL = os.getenv("MONGO_URL", "mongodb+srv://President2:Aloksingh@cluster0.e5lyefu.mongodb.net/?appName=Cluster0").strip()
 DATABASE_NAME = os.getenv(
     "DATABASE_NAME",
-    "President",
+    "King",
 ).strip() or "MikoClientBot"
 
 LOG_CHANNEL = get_int_env("LOG_CHANNEL", "-1004408448581")
